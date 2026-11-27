@@ -559,7 +559,7 @@ function Backup-FileDatabase {
     $basePathForCheck = if ($item.PSIsContainer) { $src } else { $item.DirectoryName }
     $running = Get-1CProcessesForBase -BasePath $basePathForCheck
     if ($running.Count -gt 0) {
-        Write-Log "Учётка: активны процессы 1С для $basePathForCheck: $($running.Id -join ', ')" 'WARN'
+        Write-Log "Учётка: активны процессы 1С для ${basePathForCheck}: $(running.Id -join ', ')" 'WARN'
     }
 
     # ── 2. VSS-снимок: консистентная копия без остановки 1С ──
@@ -729,7 +729,7 @@ function Backup-DtDatabase {
     } else {
         $running = Get-1CProcessesForBase -BasePath $basePath
         if ($running.Count -gt 0) {
-            Write-Log "ВНИМАНИЕ: активны процессы 1С для $basePath: $($running.Id -join ', '). Выгрузка может завершиться ошибкой — 1С не позволяет открыть занятую базу в консольном режиме." 'WARN'
+            Write-Log "ВНИМАНИЕ: активны процессы 1С для ${basePath}: $(running.Id -join ', '). Выгрузка может завершиться ошибкой — 1С не позволяет открыть занятую базу в консольном режиме." 'WARN'
         }
     }
 
