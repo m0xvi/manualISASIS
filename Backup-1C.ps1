@@ -1,0 +1,1037 @@
+﻿<#
+.SYNOPSIS
+    Ежедневный бекап баз 1С с уведомлением в Telegram (Windows Server 2022).
+
+.DESCRIPTION
+    Скрипт выполняет бекап нескольких баз 1С и отправляет сводный отчёт в Telegram.
+
+    Основной сценарий — файловые базы (File): копирование 1Cv8.1CD или папки базы.
+
+    БЕЗОПАСНОСТЬ (чтобы не зависала 1С и конфигуратор):
+      - Для файловых баз по умолчанию используется VSS-снимок тома (UseVss=true):
+        консистентная копия без остановки 1С, даже если пользователи подключены.
+      - Если VSS недоступен и AllowUnsafeCopy=false (по умолчанию) — бекап
+        завершается с ошибкой, а НЕ копирует файл напрямую при работающей 1С.
+      - Перед бекапом проверяются: процессы 1С с этой базой, занятость файла,
+        свободное место (с запасом), права администратора для VSS.
+      - После копирования размер копии сверяется с оригиналом: несовпадение
+        считается повреждением, бекап бракуется и удаляется.
+      - Защита от параллельных запусков (именованный мьютекс).
+      - Тайм-аут для выгрузки через 1С (DT): зависший процесс завершается.
+      - Скрипт НИКОГДА не завершает процессы 1С (кроме собственного дочернего
+        процесса выгрузки по тайм-ауту) и не блокирует пользователей.
+
+    Дополнительно поддерживаются:
+      - SQL  — бекап через SQL Server (BACKUP DATABASE, с компрессией и CHECKSUM)
+      - DT   — выгрузка через 1С:Предприятие в пакетном режиме (.dt файл)
+
+    Возможности:
+      - Сжатие бекапов (.zip через Compress-Archive или 7-Zip, если установлен)
+      - Ротация старых бекапов (хранение N дней)
+      - Проверка свободного места на диске
+      - Повторные попытки при ошибках (копирование, Telegram)
+      - Логирование в файл
+      - Уведомление в Telegram: успех/ошибка по каждой базе, размер, длительность
+      - Режим DryRun для проверки конфигурации без реального бекапа
+
+    Требования:
+      - PowerShell 5.1 или новее (встроен в Windows Server 2022)
+      - Доступ к SQL Server (для типа SQL) — через Windows Authentication или логин/пароль
+      - Доступ на чтение к файлам 1С и на запись в папку бекапов
+      - Интернет-доступ к api.telegram.org (для уведомлений)
+
+.PARAMETER ConfigPath
+    Путь к файлу конфигурации (JSON). По умолчанию — Backup-1C.config.json рядом со скриптом.
+
+.PARAMETER DryRun
+    Только проверить конфигурацию и доступность, без реального бекапа и без отправки в Telegram.
+
+.PARAMETER NoTelegram
+    Выполнить бекап, но не отправлять уведомление в Telegram.
+
+.PARAMETER TestTelegram
+    Отправить тестовое сообщение в Telegram и выйти (без бекапа).
+
+.PARAMETER Proxy
+    Прокси для Telegram, например http://127.0.0.1:1080 или socks5://127.0.0.1:1080.
+    Так как api.telegram.org в России часто не доступен без прокси,
+    параметр передаётся в Invoke-RestMethod для всех Telegram-вызовов.
+    Приоритет: параметр -Proxy > конфиг Telegram.Proxy.
+
+.EXAMPLE
+    .\Backup-1C.ps1
+    Запуск с конфигурацией по умолчанию.
+
+.EXAMPLE
+    .\Backup-1C.ps1 -ConfigPath "D:\Scripts\Backup-1C.config.json" -DryRun
+    Проверка конфигурации без бекапа.
+
+.EXAMPLE
+    .\Backup-1C.ps1 -TestTelegram
+    Проверка Telegram-уведомлений.
+
+.NOTES
+    Автор: manualISASIS
+    Версия: 1.0
+    Совместимость: Windows Server 2022, PowerShell 5.1+
+
+    БЕЗОПАСНОСТЬ: токен бота хранится в конфиге. Не коммитьте реальный конфиг в Git!
+    Добавьте Backup-1C.config.json в .gitignore и выдайте права на чтение только учётной записи бекапа.
+#>
+#Requires -Version 5.1
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory = $false)]
+    [string]$ConfigPath = (Join-Path $PSScriptRoot "Backup-1C.config.json"),
+
+    [switch]$DryRun,
+    [switch]$NoTelegram,
+    [switch]$TestTelegram,
+
+    [string]$Proxy
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Глобальные переменные
+# ─────────────────────────────────────────────────────────────────────────────
+$script:LogFile = $null
+$script:StartTime = Get-Date
+$script:Results = @()
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Логирование
+# ─────────────────────────────────────────────────────────────────────────────
+function Write-Log {
+    param(
+        [Parameter(Mandatory = $true)][string]$Message,
+        [ValidateSet('INFO','WARN','ERROR','OK')][string]$Level = 'INFO'
+    )
+    $timestamp = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+    $line = "[$timestamp] [$Level] $Message"
+    Write-Host $line
+    if ($script:LogFile) {
+        try { Add-Content -LiteralPath $script:LogFile -Value $line -Encoding UTF8 } catch { }
+    }
+}
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Утилиты
+# ─────────────────────────────────────────────────────────────────────────────
+function Format-Size {
+    param([long]$Bytes)
+    if ($Bytes -ge 1GB) { return ('{0:N2} ГБ' -f ($Bytes / 1GB)) }
+    if ($Bytes -ge 1MB) { return ('{0:N2} МБ' -f ($Bytes / 1MB)) }
+    if ($Bytes -ge 1KB) { return ('{0:N2} КБ' -f ($Bytes / 1KB)) }
+    return "$Bytes Б"
+}
+
+function Format-Duration {
+    param([TimeSpan]$Duration)
+    if ($Duration.TotalHours -ge 1) { return ('{0} ч {1} мин {2} сек' -f [int]$Duration.TotalHours, $Duration.Minutes, $Duration.Seconds) }
+    if ($Duration.TotalMinutes -ge 1) { return ('{0} мин {1} сек' -f [int]$Duration.TotalMinutes, $Duration.Seconds) }
+    return ('{0:N1} сек' -f $Duration.TotalSeconds)
+}
+
+function Escape-Html {
+    param([string]$Text)
+    if ([string]::IsNullOrEmpty($Text)) { return '' }
+    return $Text.Replace('&','&amp;').Replace('<','&lt;').Replace('>','&gt;')
+}
+
+function Test-DiskSpace {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [long]$RequiredBytes = 0
+    )
+    try {
+        $drive = (Get-Item -LiteralPath $Path -ErrorAction Stop).PSDrive
+        if (-not $drive) {
+            $root = [System.IO.Path]::GetPathRoot((Resolve-Path -LiteralPath $Path).Path)
+            $drive = Get-PSDrive -Name $root.TrimEnd(':','\') -ErrorAction Stop
+        }
+        $free = $drive.Free
+        $freePct = if ($drive.Used + $drive.Free -gt 0) { [math]::Round($free / ($drive.Used + $drive.Free) * 100, 1) } else { 100 }
+        Write-Log "Диск $($drive.Name): свободно $(Format-Size $free) ($freePct%)"
+        if ($freePct -lt 10) {
+            Write-Log "ВНИМАНИЕ: на диске $($drive.Name) осталось менее 10% свободного места!" 'WARN'
+        }
+        if ($RequiredBytes -gt 0 -and $free -lt $RequiredBytes) {
+            Write-Log "ВНИМАНИЕ: свободного места ($(Format-Size $free)) может не хватить для бекапа (нужно ~$(Format-Size $RequiredBytes))" 'WARN'
+        }
+        return $true
+    } catch {
+        Write-Log "Не удалось проверить свободное место для '$Path': $($_.Exception.Message)" 'WARN'
+        return $false
+    }
+}
+
+function Test-IsAdmin {
+    $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+    return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+function Get-1CProcessesForBase {
+    param([Parameter(Mandatory = $true)][string]$BasePath)
+    # Ищем процессы 1С, у которых в командной строке указана эта база.
+    # Только чтение: процессы НЕ завершаются.
+    $found = @()
+    try {
+        $procs = Get-CimInstance Win32_Process -Filter "Name='1cv8.exe' OR Name='1cv8c.exe' OR Name='1c8t.exe'" -ErrorAction Stop
+        foreach ($proc in $procs) {
+            try {
+                if ($proc.CommandLine -and $proc.CommandLine -like "*$BasePath*") {
+                    $found += [PSCustomObject]@{ Id = $proc.ProcessId; Name = $proc.Name; CommandLine = $proc.CommandLine }
+                }
+            } catch { }
+        }
+    } catch {
+        Write-Log "Не удалось получить список процессов 1С: $($_.Exception.Message)" 'WARN'
+    }
+    return $found
+}
+
+function Get-FolderSizeBytes {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    try {
+        $sum = (Get-ChildItem -LiteralPath $Path -Recurse -File -Force -ErrorAction Stop | Measure-Object -Property Length -Sum).Sum
+        if ($null -eq $sum) { return 0 }
+        return [long]$sum
+    } catch {
+        Write-Log "Не удалось оценить размер папки $Path : $($_.Exception.Message)" 'WARN'
+        return 0
+    }
+}
+
+function Get-FreeSpaceBytes {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    try {
+        $fullPath = (Resolve-Path -LiteralPath $Path -ErrorAction Stop).Path
+        $root = [System.IO.Path]::GetPathRoot($fullPath)
+        $drive = Get-PSDrive -Name $root.TrimEnd(':','\') -ErrorAction Stop
+        return [long]$drive.Free
+    } catch {
+        return $null
+    }
+}
+
+function Get-ShadowRegistryFile {
+    param([Parameter(Mandatory = $true)][string]$BackupRoot)
+    return Join-Path (Join-Path $BackupRoot 'logs') 'vss_shadow_ids.txt'
+}
+
+function Register-ShadowCopyId {
+    param(
+        [Parameter(Mandatory = $true)][string]$RegistryFile,
+        [Parameter(Mandatory = $true)][string]$ShadowId
+    )
+    try {
+        $dir = Split-Path -Parent $RegistryFile
+        if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+        Add-Content -LiteralPath $RegistryFile -Value $ShadowId -Encoding UTF8 -ErrorAction Stop
+    } catch {
+        Write-Log "VSS: не удалось записать ID снимка $ShadowId в реестр: $($_.Exception.Message)" 'WARN'
+    }
+}
+
+function Remove-StaleShadowCopies {
+    param(
+        [Parameter(Mandatory = $true)][string]$BackupRoot,
+        [int]$IdleHours = 2
+    )
+    # Удаляются только снимки, созданные НЫНЕШНИМ скриптом (ID записаны в файл).
+    # Чужие теневые копии (другого ПО) не трогаются.
+    $registryFile = Get-ShadowRegistryFile -BackupRoot $BackupRoot
+    if (-not (Test-Path -LiteralPath $registryFile)) { return }
+    $cutoff = (Get-Date).AddHours(-$IdleHours)
+    $ids = @(Get-Content -LiteralPath $registryFile -ErrorAction SilentlyContinue |
+        Where-Object { [string]::IsNullOrWhiteSpace($_) -eq $false })
+    if ($ids.Count -eq 0) { return }
+    try {
+        $shadows = Get-CimInstance Win32_ShadowCopy -Namespace root/cimv2 -ErrorAction Stop
+    } catch {
+        Write-Log "VSS: не удалось получить список снимков: $($_.Exception.Message)" 'WARN'
+        return
+    }
+    $kept = @()
+    foreach ($id in $ids) {
+        $s = $shadows | Where-Object { $_.ID -eq $id } | Select-Object -First 1
+        if (-not $s) { continue }
+        if ($s.InstallDate -lt $cutoff) {
+            try {
+                Invoke-CimMethod -CimInstance $s -MethodName Delete -ErrorAction Stop | Out-Null
+                Write-Log "VSS: удалена устаревшая снимок $id от $($s.InstallDate)"
+            } catch {
+                Write-Log "VSS: не удалось удалить снимок $id : $($_.Exception.Message)" 'WARN'
+                $kept += $id
+            }
+        } else {
+            $kept += $id
+        }
+    }
+    if ($kept.Count -eq 0) {
+        Remove-Item -LiteralPath $registryFile -Force -ErrorAction SilentlyContinue
+    } else {
+        Set-Content -LiteralPath $registryFile -Value $kept -Encoding UTF8 -ErrorAction SilentlyContinue
+    }
+}
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Telegram
+# ─────────────────────────────────────────────────────────────────────────────
+function Send-TelegramMessage {
+    param(
+        [Parameter(Mandatory = $true)][string]$Text,
+        [Parameter(Mandatory = $true)]$TelegramConfig,
+        [string]$Proxy,
+        [int]$MaxRetries = 3
+    )
+
+    $botToken = $TelegramConfig.BotToken
+    $chatId   = $TelegramConfig.ChatId
+
+    if ([string]::IsNullOrWhiteSpace($botToken) -or [string]::IsNullOrWhiteSpace($chatId)) {
+        Write-Log 'Telegram: не заданы BotToken или ChatId, уведомление пропущено.' 'WARN'
+        return $false
+    }
+
+    $url = "https://api.telegram.org/bot$botToken/sendMessage"
+
+    # Прокси: из конфига (Telegram.Proxy) или из параметра -Proxy.
+    # В России без прокси api.telegram.org не доступен.
+    $proxy = $Proxy
+    if ([string]::IsNullOrWhiteSpace($proxy) -and $TelegramConfig.Proxy) {
+        $proxy = $TelegramConfig.Proxy
+    }
+    if (-not [string]::IsNullOrWhiteSpace($proxy)) {
+        Write-Log "Telegram: прокси включено: $proxy" 'INFO'
+    }
+
+    $bodyObj = @{
+        chat_id                  = $chatId
+        text                     = $Text
+        parse_mode               = 'HTML'
+        disable_web_page_preview = $true
+    }
+    if ($TelegramConfig.ThreadId) {
+        $bodyObj['message_thread_id'] = [int]$TelegramConfig.ThreadId
+    }
+
+    $bodyJson = $bodyObj | ConvertTo-Json -Compress
+    $bodyBytes = [System.Text.Encoding]::UTF8.GetBytes($bodyJson)
+
+    for ($attempt = 1; $attempt -le $MaxRetries; $attempt++) {
+        try {
+            $proxyArgs = @{}
+            if (-not [string]::IsNullOrWhiteSpace($proxy)) {
+                $proxyArgs['Proxy'] = $proxy
+            }
+            $response = Invoke-RestMethod -Uri $url -Method Post -Body $bodyBytes -ContentType 'application/json; charset=utf-8' -TimeoutSec 30 @proxyArgs
+            if ($response.ok) {
+                Write-Log 'Telegram: уведомление отправлено.' 'OK'
+                return $true
+            } else {
+                Write-Log "Telegram: API вернуло ok=false (попытка $attempt/$MaxRetries)" 'WARN'
+            }
+        } catch {
+            Write-Log "Telegram: ошибка отправки (попытка $attempt/$MaxRetries): $($_.Exception.Message)" 'WARN'
+        }
+        if ($attempt -lt $MaxRetries) { Start-Sleep -Seconds (5 * $attempt) }
+    }
+
+    Write-Log 'Telegram: не удалось отправить уведомление после всех попыток.' 'ERROR'
+    return $false
+}
+
+function Build-TelegramReport {
+    param(
+        [Parameter(Mandatory = $true)]$Config,
+        [Parameter(Mandatory = $true)][array]$Results,
+        [Parameter(Mandatory = $true)][TimeSpan]$TotalDuration,
+        [bool]$IsDryRun = $false
+    )
+
+    $successCount = ($Results | Where-Object { $_.Success }).Count
+    $failCount    = $Results.Count - $successCount
+    $totalSize    = ($Results | Where-Object { $_.Success } | Measure-Object -Property SizeBytes -Sum).Sum
+    if ($null -eq $totalSize) { $totalSize = 0 }
+
+    $allOk = ($failCount -eq 0)
+    $icon  = if ($allOk) { '✅' } else { '❌' }
+    $title = if ($allOk) { 'Бекап 1С завершён успешно' } else { 'Бекап 1С завершён с ошибками' }
+    if ($IsDryRun) { $title = 'Проверка бекапа 1С (DryRun)' }
+
+    $lines = @()
+    $lines += "$icon <b>$title</b>"
+    $lines += "📅 $(Get-Date -Format 'dd.MM.yyyy HH:mm')"
+    $lines += "⏱ Длительность: $(Format-Duration $TotalDuration)"
+    $lines += "📦 Базы: $successCount/$($Results.Count) успешно, объём: $(Format-Size $totalSize)"
+    $lines += ''
+
+    foreach ($r in $Results) {
+        $name = Escape-Html $r.Name
+        if ($r.Success) {
+            $lines += "✅ <b>$name</b> — $(Format-Size $r.SizeBytes) ($(Format-Duration $r.Duration))"
+        } else {
+            $err = Escape-Html $r.Error
+            # Обрезаем длинную ошибку для Telegram
+            if ($err.Length -gt 300) { $err = $err.Substring(0, 300) + '…' }
+            $lines += "❌ <b>$name</b>"
+            $lines += "   <code>$err</code>"
+        }
+    }
+
+    $text = $lines -join "`n"
+    # Telegram: лимит 4096 символов
+    if ($text.Length -gt 4000) {
+        $text = $text.Substring(0, 4000) + "`n`n… (отчёт обрезан, смотрите лог)"
+    }
+    return $text
+}
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Бекап SQL
+# ─────────────────────────────────────────────────────────────────────────────
+function Backup-SqlDatabase {
+    param(
+        [Parameter(Mandatory = $true)]$DbConfig,
+        [Parameter(Mandatory = $true)]$SqlConfig,
+        [Parameter(Mandatory = $true)][string]$BackupDir,
+        [Parameter(Mandatory = $true)][string]$Timestamp
+    )
+
+    $dbName = $DbConfig.DbName
+    $bakFile = Join-Path $BackupDir "$Timestamp.bak"
+    $finalFile = $bakFile
+
+    # Экранируем кавычки в пути для SQL
+    $bakPathEscaped = $bakFile.Replace("'", "''")
+    $dbNameEscaped = $dbName.Replace("]", "]]")
+
+    $sql = @"
+BACKUP DATABASE [$dbNameEscaped]
+TO DISK = N'$bakPathEscaped'
+WITH INIT, COMPRESSION, CHECKSUM, STATS 10;
+"@
+
+    # Строка подключения
+    $server = $SqlConfig.Server
+    if ($SqlConfig.Instance) { $server = "$server\$($SqlConfig.Instance)" }
+
+    if ($SqlConfig.UseWindowsAuth) {
+        $connString = "Server=$server;Database=master;Integrated Security=True;Connect Timeout=30;"
+    } else {
+        $connString = "Server=$server;Database=master;User Id=$($SqlConfig.User);Password=$($SqlConfig.Password);Connect Timeout=30;"
+    }
+
+    Write-Log "SQL бекап: $dbName → $bakFile"
+
+    $conn = New-Object System.Data.SqlClient.SqlConnection($connString)
+    try {
+        $conn.Open()
+        $cmd = $conn.CreateCommand()
+        $cmd.CommandText = $sql
+        $cmd.CommandTimeout = 7200  # 2 часа
+        [void]$cmd.ExecuteNonQuery()
+    } finally {
+        $conn.Close()
+        $conn.Dispose()
+    }
+
+    if (-not (Test-Path -LiteralPath $bakFile)) {
+        throw "Файл бекапа не создан: $bakFile"
+    }
+
+    $size = (Get-Item -LiteralPath $bakFile).Length
+    if ($size -eq 0) { throw "Файл бекапа пустой: $bakFile" }
+
+    # Сжатие
+    if ($DbConfig.Compress -ne $false) {
+        $zipFile = "$bakFile.zip"
+        Write-Log "Сжатие: $bakFile → $zipFile"
+        Compress-BackupFile -SourceFile $bakFile -DestFile $zipFile
+        Remove-Item -LiteralPath $bakFile -Force
+        $finalFile = $zipFile
+        $size = (Get-Item -LiteralPath $finalFile).Length
+    }
+
+    return @{ File = $finalFile; SizeBytes = $size }
+}
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Бекап файловой базы
+# ─────────────────────────────────────────────────────────────────────────────
+function Backup-FileDatabase {
+    param(
+        [Parameter(Mandatory = $true)]$DbConfig,
+        [Parameter(Mandatory = $true)][string]$BackupDir,
+        [Parameter(Mandatory = $true)][string]$Timestamp,
+        [bool]$UseVss = $true,
+        [bool]$AllowUnsafeCopy = $false
+    )
+
+    $src = $DbConfig.FilePath
+    if (-not (Test-Path -LiteralPath $src)) {
+        throw "Исходный путь не найден: $src"
+    }
+
+    $item = Get-Item -LiteralPath $src
+    $destFile = $null
+    $shadowId = $null
+    $effectiveSrc = $src
+    $shadowRegistryFile = Get-ShadowRegistryFile -BackupRoot $BackupDir
+
+    # ── 1. Проверка: есть ли запущенные процессы 1С для этой базы ──
+    $basePathForCheck = if ($item.PSIsContainer) { $src } else { $item.DirectoryName }
+    $running = Get-1CProcessesForBase -BasePath $basePathForCheck
+    if ($running.Count -gt 0) {
+        Write-Log "Учётка: активны процессы 1С для $basePathForCheck: $($running.Id -join ', ')" 'WARN'
+    }
+
+    # ── 2. VSS-снимок: консистентная копия без остановки 1С ──
+    $vssOk = $false
+    if ($UseVss) {
+        if (Test-IsAdmin) {
+            try {
+                $shadow = New-VssShadowCopy -Path $src
+                $shadowId = $shadow.ID
+                $effectiveSrc = $shadow.ShadowPath
+                $vssOk = $true
+                Register-ShadowCopyId -RegistryFile $shadowRegistryFile -ShadowId $shadowId
+                Write-Log "VSS: снимок создан, копирование из: $effectiveSrc"
+            } catch {
+                Write-Log "VSS: не удалось создать снимок: $($_.Exception.Message)" 'WARN'
+            }
+        } else {
+            Write-Log "VSS: нет прав администратора, копирование по умолчанию недоступно." 'WARN'
+        }
+    }
+
+    # ── 3. Защита: копирование напрямую при работающей 1С запрещено по умолчанию ──
+    $needUnsafe = (-not $vssOk) -and (($running.Count -gt 0) -or (-not $item.PSIsContainer -and (Test-FileLocked -Path $src)))
+    if ($needUnsafe -and -not $AllowUnsafeCopy) {
+        throw "ОШИБКА БЕЗОПАСНОСТИ: для $basePathForCheck нельзя сделать безопасный бекап: VSS недоступен и 1С активна. Завершите работу пользователей, запустите задачу от администратора или включите UseVss=false и AllowUnsafeCopy=true (с несмещённой 1С бекап может быть повреждён)."
+    }
+    if (-not $vssOk -and -not $needUnsafe) {
+        Write-Log "VSS: копирование напрямую, процессов 1С для базы не найдено."
+    }
+    if ($needUnsafe -and $AllowUnsafeCopy) {
+        Write-Log "ВНИМАНИЕ: копирование напрямую при активной 1С (AllowUnsafeCopy=true). Бекап может быть повреждён!" 'WARN'
+    }
+
+    # Свободное место: нужен объём копии + запас 25% для архива и временных файлов
+    if ($vssOk -or $needUnsafe) {
+        $srcSize = if ($item.PSIsContainer) { Get-FolderSizeBytes -Path $src } else { $item.Length }
+        if ($srcSize -gt 0) {
+            $free = Get-FreeSpaceBytes -Path $BackupDir
+            if ($null -ne $free) {
+                $required = [long]($srcSize * 1.25)
+                if ($free -lt $required) {
+                    throw "Недостаточно свободного места: нужно ~$(Format-Size $required), доступно: $(Format-Size $free)"
+                }
+            }
+        }
+    }
+
+    try {
+        if ($item.PSIsContainer) {
+            # Папка файловой базы: robocopy → временная папка → zip → удалить временную
+            $tmpDir = Join-Path $BackupDir "_tmp_$Timestamp"
+            $zipFile = Join-Path $BackupDir "$Timestamp.zip"
+            try {
+                if (Test-Path -LiteralPath $tmpDir) { Remove-Item -LiteralPath $tmpDir -Recurse -Force }
+                New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+                Write-Log "Копирование папки (robocopy): $effectiveSrc → $tmpDir"
+                Copy-FolderWithRobocopy -Source $effectiveSrc -Destination $tmpDir
+
+                # Проверка целостности копии (размер)
+                $tmpSize = Get-FolderSizeBytes -Path $tmpDir
+                $origSize = Get-FolderSizeBytes -Path $src
+                if ($tmpSize -lt $origSize) {
+                    throw "Проверка целостности: размер копии меньше оригинала ($tmpSize < $origSize), бекап бракован."
+                }
+                Write-Log "Проверка целостности OK: $tmpSize байт"
+
+                Write-Log "Архивация папки: $tmpDir → $zipFile"
+                Compress-BackupFolder -SourceFolder $tmpDir -DestFile $zipFile
+                $destFile = $zipFile
+            } finally {
+                if (Test-Path -LiteralPath $tmpDir) {
+                    Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+                }
+            }
+        } else {
+            # Одиночный файл 1Cv8.1CD
+            $ext = [System.IO.Path]::GetExtension($effectiveSrc)
+            if ([string]::IsNullOrWhiteSpace($ext)) { $ext = '.1CD' }
+            $destFile = Join-Path $BackupDir "$Timestamp$ext"
+            Write-Log "Копирование файла: $effectiveSrc → $destFile"
+            Copy-WithRetry -Source $effectiveSrc -Destination $destFile
+
+            # Проверка целостности копии (размер)
+            $copySize = (Get-Item -LiteralPath $destFile).Length
+            if ($copySize -ne $item.Length) {
+                Remove-Item -LiteralPath $destFile -Force -ErrorAction SilentlyContinue
+                throw "Проверка целостности: размер копии $copySize != оригинала $($item.Length), бекап бракован."
+            }
+            Write-Log "Проверка целостности OK: $copySize байт"
+
+            if ($DbConfig.Compress -ne $false) {
+                $zipFile = "$destFile.zip"
+                Write-Log "Сжатие: $destFile → $zipFile"
+                Compress-BackupFile -SourceFile $destFile -DestFile $zipFile
+                Remove-Item -LiteralPath $destFile -Force
+                $destFile = $zipFile
+            }
+        }
+    } finally {
+        if ($shadowId) {
+            Remove-VssShadowCopy -ID $shadowId -RegistryFile $shadowRegistryFile
+        }
+    }
+
+    if (-not (Test-Path -LiteralPath $destFile)) {
+        throw "Файл бекапа не создан: $destFile"
+    }
+    $size = (Get-Item -LiteralPath $destFile).Length
+    if ($size -eq 0) { throw "Файл бекапа пустой: $destFile" }
+
+    return @{ File = $destFile; SizeBytes = $size }
+}
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Бекап через 1С:Предприятие (.dt)
+# ─────────────────────────────────────────────────────────────────────────────
+function Backup-DtDatabase {
+    param(
+        [Parameter(Mandatory = $true)]$DbConfig,
+        [Parameter(Mandatory = $true)][string]$BackupDir,
+        [Parameter(Mandatory = $true)][string]$Timestamp
+    )
+
+    $oneCPath = $DbConfig.OneCPath
+    if (-not $oneCPath) { $oneCPath = 'C:\Program Files\1cv8\8.3.24\bin\1cv8.exe' }
+    if (-not (Test-Path -LiteralPath $oneCPath)) {
+        throw "Не найден исполняемый файл 1С: $oneCPath (укажите OneCPath в конфиге)"
+    }
+
+    $dtFile = Join-Path $BackupDir "$Timestamp.dt"
+    $dtPathEscaped = $dtFile.Replace('"', '""')
+
+    # Команда выгрузки: ВыгрузитьИнформационнуюБазу("путь"); ЗавершитьРаботуСистемы();
+    $command = "ВыгрузитьИнформационнуюБазу(`"$dtPathEscaped`"); ЗавершитьРаботуСистемы();"
+
+    $oneCArgs = @(
+        'ENTERPRISE',
+        '/F', "`"$($DbConfig.FilePath)`"",
+        '/C', "`"$command`""
+    )
+    if ($DbConfig.User) { $oneCArgs += @('/N', "`"$($DbConfig.User)`"") }
+    if ($DbConfig.Password) { $oneCArgs += @('/P', "`"$($DbConfig.Password)`"") }
+
+    Write-Log "1С выгрузка (.dt): $($DbConfig.FilePath) → $dtFile"
+    Write-Log "Команда: $oneCPath $($oneCArgs -join ' ')"
+
+    # Запуск с тайм-аутом: фоновый воркер завершает дочерний процесс выгрузки
+    # по истечении DtTimeoutMinutes (default 60), чтобы скрипт не висел.
+    # Уничтожаются только процесс, запущенный этим скриптом — ворки пользователей не трогаем.
+    $dtTimeout = 60
+    if ($DbConfig.DtTimeoutMinutes) { $dtTimeout = [int]$DbConfig.DtTimeoutMinutes }
+    $dtProcess = $null
+    $dtJob = $null
+    $dtStart = Get-Date
+    try {
+        $dtProcess = Start-Process -FilePath $oneCPath -ArgumentList $oneCArgs -PassThru -NoNewWindow
+        $watchdog = {
+            param($proc, $minutes)
+            $secs = $minutes * 60
+            $proc.WaitForExit($secs * 1000)
+            if (-not $proc.HasExited) {
+                try { $proc.Kill() } catch { }
+            }
+        }
+        $dtJob = Start-Job -ScriptBlock $watchdog -ArgumentList $dtProcess, $dtTimeout -ErrorAction Stop
+        $dtProcess.WaitForExit() | Out-Null
+        $elapsed = (Get-Date) - $dtStart
+        if ($elapsed.TotalMinutes -ge $dtTimeout) {
+            throw "1С выгрузка не завершилась за $dtTimeout мин. Дочерний процесс выгрузки завершён скриптом. Ворки пользователей не затронуты."
+        }
+    } finally {
+        if ($dtJob) {
+            try { Stop-Job -Job $dtJob -ErrorAction SilentlyContinue } catch { }
+            try { Remove-Job -Job $dtJob -Force -ErrorAction SilentlyContinue } catch { }
+        }
+    }
+    if ($dtProcess -and -not $dtProcess.HasExited) {
+        throw "1С выгрузка не завершилась за $dtTimeout мин."
+    }
+    if ($dtProcess -and $dtProcess.ExitCode -ne 0) {
+        throw "1С выгрузка завершилась с кодом $($dtProcess.ExitCode)"
+    }
+    if (-not (Test-Path -LiteralPath $dtFile)) {
+        throw "Файл выгрузки не создан: $dtFile"
+    }
+
+    $size = (Get-Item -LiteralPath $dtFile).Length
+    if ($size -eq 0) { throw "Файл выгрузки пустой: $dtFile" }
+
+    $finalFile = $dtFile
+    if ($DbConfig.Compress -ne $false) {
+        $zipFile = "$dtFile.zip"
+        Write-Log "Сжатие: $dtFile → $zipFile"
+        Compress-BackupFile -SourceFile $dtFile -DestFile $zipFile
+        Remove-Item -LiteralPath $dtFile -Force
+        $finalFile = $zipFile
+        $size = (Get-Item -LiteralPath $finalFile).Length
+    }
+
+    return @{ File = $finalFile; SizeBytes = $size }
+}
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Вспомогательные: копирование с повторами, сжатие
+# ─────────────────────────────────────────────────────────────────────────────
+function Copy-WithRetry {
+    param(
+        [Parameter(Mandatory = $true)][string]$Source,
+        [Parameter(Mandatory = $true)][string]$Destination,
+        [int]$MaxRetries = 3
+    )
+    for ($i = 1; $i -le $MaxRetries; $i++) {
+        try {
+            Copy-Item -LiteralPath $Source -Destination $Destination -Force -ErrorAction Stop
+            return
+        } catch {
+            Write-Log "Копирование: попытка $i/$MaxRetries не удалась: $($_.Exception.Message)" 'WARN'
+            if ($i -eq $MaxRetries) { throw }
+            Start-Sleep -Seconds (10 * $i)
+        }
+    }
+}
+
+function Test-FileLocked {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    try {
+        $stream = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::None)
+        $stream.Close()
+        return $false
+    } catch {
+        return $true
+    }
+}
+
+function New-VssShadowCopy {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $volumeRoot = [System.IO.Path]::GetPathRoot($Path)
+    if ([string]::IsNullOrWhiteSpace($volumeRoot)) { throw "Не удалось определить том для пути: $Path" }
+    $class = Get-CimClass -ClassName Win32_ShadowCopy -Namespace root/cimv2 -ErrorAction Stop
+    $result = Invoke-CimMethod -CimInstance $class -MethodName Create -Arguments @{ Volume = $volumeRoot; Context = 'ClientAccessible' } -ErrorAction Stop
+    if ($result.ReturnValue -ne 0) { throw "VSS Create вернул код $($result.ReturnValue)" }
+    $shadow = Get-CimInstance -ClassName Win32_ShadowCopy -Namespace root/cimv2 -Filter "ID='$($result.ID)'" -ErrorAction Stop
+    $relative = $Path.Substring($volumeRoot.Length)
+    $shadowPath = Join-Path $shadow.DeviceObject $relative
+    return @{ ID = $result.ID; ShadowPath = $shadowPath; DeviceObject = $shadow.DeviceObject }
+}
+
+function Remove-VssShadowCopy {
+    param(
+        [Parameter(Mandatory = $true)][string]$ID,
+        [Parameter(Mandatory = $false)][string]$RegistryFile
+    )
+    try {
+        $shadow = Get-CimInstance -ClassName Win32_ShadowCopy -Namespace root/cimv2 -Filter "ID='$ID'" -ErrorAction Stop
+        if ($shadow) {
+            Invoke-CimMethod -CimInstance $shadow -MethodName Delete -ErrorAction Stop | Out-Null
+            Write-Log "VSS: снимок $ID удалён."
+            if ($RegistryFile -and (Test-Path -LiteralPath $RegistryFile)) {
+                try {
+                    $kept = @(Get-Content -LiteralPath $RegistryFile -ErrorAction SilentlyContinue |
+                        Where-Object { $_ -and $_ -ne $ID })
+                    if ($kept.Count -eq 0) { Remove-Item -LiteralPath $registryFile -Force -ErrorAction SilentlyContinue }
+                    else { Set-Content -LiteralPath $RegistryFile -Value $kept -Encoding UTF8 }
+                } catch { }
+            }
+        }
+    } catch {
+        Write-Log "VSS: не удалось удалить снимок $ID : $($_.Exception.Message)" 'WARN'
+    }
+}
+
+function Copy-FolderWithRobocopy {
+    param(
+        [Parameter(Mandatory = $true)][string]$Source,
+        [Parameter(Mandatory = $true)][string]$Destination
+    )
+    $robocopy = Get-Command robocopy.exe -ErrorAction SilentlyContinue
+    if (-not $robocopy) {
+        Write-Log "robocopy не найден, копирование через Copy-Item."
+        Copy-Item -LiteralPath (Join-Path $Source '*') -Destination $Destination -Recurse -Force -ErrorAction Stop
+        return
+    }
+    # /E — все подпапки, /R:3 /W:10 — повторы, /NP /NDL /NJH /NFL — тихий режим
+    & $robocopy.Source $Source $Destination /E /R:3 /W:10 /NP /NDL /NJH /NFL | Out-Null
+    # Коды robocopy 0-7 — успех, >=8 — ошибка
+    if ($LASTEXITCODE -ge 8) {
+        throw "robocopy завершился с ошибкой (код $LASTEXITCODE)"
+    }
+}
+
+function Compress-BackupFile {
+    param(
+        [Parameter(Mandatory = $true)][string]$SourceFile,
+        [Parameter(Mandatory = $true)][string]$DestFile
+    )
+    $sevenZip = Get-Command 7z.exe -ErrorAction SilentlyContinue
+    if ($sevenZip) {
+        & $sevenZip.Source a -tzip "$DestFile" "$SourceFile" | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "7-Zip завершился с кодом $LASTEXITCODE" }
+    } else {
+        Compress-Archive -LiteralPath $SourceFile -DestinationPath $DestFile -Force -CompressionLevel Optimal
+    }
+}
+
+function Compress-BackupFolder {
+    param(
+        [Parameter(Mandatory = $true)][string]$SourceFolder,
+        [Parameter(Mandatory = $true)][string]$DestFile
+    )
+    $sevenZip = Get-Command 7z.exe -ErrorAction SilentlyContinue
+    if ($sevenZip) {
+        & $sevenZip.Source a -tzip "$DestFile" "$SourceFolder\*" | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "7-Zip завершился с кодом $LASTEXITCODE" }
+    } else {
+        Compress-Archive -Path (Join-Path $SourceFolder '*') -DestinationPath $DestFile -Force -CompressionLevel Optimal
+    }
+}
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Ротация старых бекапов
+# ─────────────────────────────────────────────────────────────────────────────
+function Remove-OldBackups {
+    param(
+        [Parameter(Mandatory = $true)][string]$BackupRoot,
+        [Parameter(Mandatory = $true)][int]$RetentionDays
+    )
+    if ($RetentionDays -le 0) { return }
+    $cutoff = (Get-Date).AddDays(-$RetentionDays)
+    $removed = 0
+    Get-ChildItem -LiteralPath $BackupRoot -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+        Get-ChildItem -LiteralPath $_.FullName -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.LastWriteTime -lt $cutoff } |
+            ForEach-Object {
+                try {
+                    Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop
+                    Write-Log "Удалён старый бекап: $($_.FullName)"
+                    $removed++
+                } catch {
+                    Write-Log "Не удалось удалить $($_.FullName): $($_.Exception.Message)" 'WARN'
+                }
+            }
+    }
+    if ($removed -gt 0) { Write-Log "Ротация: удалено файлов: $removed" }
+}
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Главный блок
+# ─────────────────────────────────────────────────────────────────────────────
+# Мьютекс: предотвращение параллельных запусков (иначе два бекапа могут
+# конфликтовать в VSS, ломать временные папки и дублировать уведомления).
+$mutexName = "Local\Backup-1C-$(if ($DryRun) { 'DryRun' } else { 'Prod' })"
+$mutex = $null
+try {
+    $mutex = New-Object System.Threading.Mutex($false, $mutexName)
+    if (-not $mutex.WaitOne(0, $false)) {
+        Write-Host "Бекап уже запущен (мутекс $mutexName). Завершаю."
+        Write-Host "Если предыдущий запуск завис, снимите блокировку либо перезапустите скрипт."
+        exit 2
+    }
+} catch {
+    Write-Log "Не удалось создать мьютекс: $($_.Exception.Message). Запуск продолжается." 'WARN'
+}
+
+$config = $null
+
+try {
+    # Загрузка конфигурации
+    if (-not (Test-Path -LiteralPath $ConfigPath)) {
+        throw "Файл конфигурации не найден: $ConfigPath. Создайте его на основе Backup-1C.config.json.example"
+    }
+    Write-Log "Конфигурация: $ConfigPath"
+    $config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
+
+    $backupRoot = $config.BackupRoot
+    if ([string]::IsNullOrWhiteSpace($backupRoot)) { throw 'В конфиге не задан BackupRoot' }
+    # Ротация: по умолчанию 21 день (3 недели)
+    $retentionDays = if ($config.RetentionDays) { [int]$config.RetentionDays } else { 21 }
+
+    # Прокси для Telegram: приоритет у параметра -Proxy, иначе Telegram.Proxy из конфига
+    $telegramProxy = $Proxy
+    if ([string]::IsNullOrWhiteSpace($telegramProxy) -and $config.Telegram -and $config.Telegram.Proxy) {
+        $telegramProxy = $config.Telegram.Proxy
+    }
+    if (-not [string]::IsNullOrWhiteSpace($telegramProxy)) {
+        Write-Log 'Telegram: прокси: $telegramProxy' 'INFO'
+    }
+
+    # Папки бекапов и логов
+    if (-not (Test-Path -LiteralPath $backupRoot)) {
+        New-Item -ItemType Directory -Path $backupRoot -Force | Out-Null
+    }
+    $logDir = Join-Path $backupRoot 'logs'
+    if (-not (Test-Path -LiteralPath $logDir)) {
+        New-Item -ItemType Directory -Path $logDir -Force | Out-Null
+    }
+    $script:LogFile = Join-Path $logDir ("backup_{0}.log" -f (Get-Date -Format 'yyyy-MM-dd'))
+
+    Write-Log '═══════════════════════════════════════════════════════════════'
+    Write-Log "Старт бекапа 1С. Режим: $(if ($DryRun) { 'DryRun' } else { 'Обычный' })"
+    Write-Log "Корень бекапов: $backupRoot, хранение: $retentionDays дн."
+
+    # Проверка Telegram
+    if ($TestTelegram) {
+        $testText = "🔔 <b>Тест уведомления</b>`n📅 $(Get-Date -Format 'dd.MM.yyyy HH:mm')`nСкрипт бекапа 1С работает корректно."
+        $ok = Send-TelegramMessage -Text $testText -TelegramConfig $config.Telegram -Proxy $telegramProxy
+        if ($ok) { Write-Log 'Тест Telegram: успешно.' 'OK'; exit 0 }
+        else { Write-Log 'Тест Telegram: не удалось.' 'ERROR'; exit 1 }
+    }
+
+    # Проверка свободного места
+    Test-DiskSpace -Path $backupRoot | Out-Null
+
+    $timestamp = Get-Date -Format 'yyyy-MM-dd_HH-mm-ss'
+    $databases = @($config.Databases)
+    if (-not $databases -or $databases.Count -eq 0) {
+        throw 'В конфиге не задан ни одной базы (Databases пуст)'
+    }
+
+    Write-Log "Баз к бекапу: $($databases.Count)"
+
+    foreach ($db in $databases) {
+        $dbName = $db.Name
+        $dbType = $db.Type
+        $dbStart = Get-Date
+
+        # Папка для этой базы
+        $safeName = ($dbName -replace '[\\/:*?"<>|]', '_')
+        $dbBackupDir = Join-Path $backupRoot $safeName
+        if (-not (Test-Path -LiteralPath $dbBackupDir)) {
+            New-Item -ItemType Directory -Path $dbBackupDir -Force | Out-Null
+        }
+
+        Write-Log "─── База: $dbName (тип: $dbType) ───"
+
+        # Безопасные дефолты: UseVss=true по умолчанию (запрет копирования при активной 1С)
+        # Параметры Safety читаются как с верхнего уровня конфига, так и из блока "Safety"
+        $safetyConfig = $config
+        if ($null -ne $config.Safety) { $safetyConfig = $config.Safety }
+        $useVss = $true
+        if ($null -ne $safetyConfig.UseVss) { $useVss = [bool]$safetyConfig.UseVss }
+        if ($null -ne $config.UseVss) { $useVss = [bool]$config.UseVss }
+        if ($null -ne $db.UseVss) { $useVss = [bool]$db.UseVss }
+        $allowUnsafe = $false
+        if ($null -ne $safetyConfig.AllowUnsafeCopy) { $allowUnsafe = [bool]$safetyConfig.AllowUnsafeCopy }
+        if ($null -ne $config.AllowUnsafeCopy) { $allowUnsafe = [bool]$config.AllowUnsafeCopy }
+        if ($null -ne $db.AllowUnsafeCopy) { $allowUnsafe = [bool]$db.AllowUnsafeCopy }
+
+        if ($dbType -eq 'File') { Write-Log "Безопасность: UseVss=$useVss, AllowUnsafeCopy=$allowUnsafe" }
+
+        if ($DryRun) {
+            # Только проверка доступности
+            $checkMsg = ''
+            try {
+                switch ($dbType) {
+                    'SQL' {
+                        if (-not $db.DbName) { throw 'Не задан DbName' }
+                        $checkMsg = "SQL база '$($db.DbName)' на сервере '$($config.SqlServer.Server)'"
+                    }
+                    'File' {
+                        if (-not (Test-Path -LiteralPath $db.FilePath)) { throw "Путь не найден: $($db.FilePath)" }
+                        $checkMsg = "Файл/папка: $($db.FilePath)"
+                    }
+                    'DT' {
+                        if (-not (Test-Path -LiteralPath $db.FilePath)) { throw "Путь не найден: $($db.FilePath)" }
+                        $checkMsg = "1С база: $($db.FilePath)"
+                    }
+                    default { throw "Неизвестный тип базы: $dbType (допустимо: SQL, File, DT)" }
+                }
+                Write-Log "DryRun OK: $checkMsg" 'OK'
+                $script:Results += [PSCustomObject]@{
+                    Name = $dbName; Success = $true; SizeBytes = 0
+                    Duration = (Get-Date) - $dbStart; Error = ''; File = ''
+                }
+            } catch {
+                Write-Log "DryRun ОШИБКА: $($_.Exception.Message)" 'ERROR'
+                $script:Results += [PSCustomObject]@{
+                    Name = $dbName; Success = $false; SizeBytes = 0
+                    Duration = (Get-Date) - $dbStart; Error = $_.Exception.Message; File = ''
+                }
+            }
+            continue
+        }
+
+        # Реальный бекап
+        try {
+            $result = switch ($dbType) {
+                'SQL'  { Backup-SqlDatabase -DbConfig $db -SqlConfig $config.SqlServer -BackupDir $dbBackupDir -Timestamp $timestamp }
+                'File' { Backup-FileDatabase -DbConfig $db -BackupDir $dbBackupDir -Timestamp $timestamp -UseVss $useVss -AllowUnsafeCopy $allowUnsafe }
+                'DT'   { Backup-DtDatabase -DbConfig $db -BackupDir $dbBackupDir -Timestamp $timestamp }
+                default { throw "Неизвестный тип базы: $dbType (допустимо: SQL, File, DT)" }
+            }
+            $duration = (Get-Date) - $dbStart
+            Write-Log "УСПЕХ: $dbName — $(Format-Size $result.SizeBytes), $(Format-Duration $duration), файл: $($result.File)" 'OK'
+            $script:Results += [PSCustomObject]@{
+                Name = $dbName; Success = $true; SizeBytes = $result.SizeBytes
+                Duration = $duration; Error = ''; File = $result.File
+            }
+        } catch {
+            $duration = (Get-Date) - $dbStart
+            Write-Log "ОШИБКА: $dbName — $($_.Exception.Message)" 'ERROR'
+            $script:Results += [PSCustomObject]@{
+                Name = $dbName; Success = $false; SizeBytes = 0
+                Duration = $duration; Error = $_.Exception.Message; File = ''
+            }
+        }
+    }
+
+    # Ротация и уборка устаревших VSS-снимков от предыдущих сбоев
+    if (-not $DryRun) {
+        Remove-OldBackups -BackupRoot $backupRoot -RetentionDays $retentionDays
+        Remove-StaleShadowCopies -BackupRoot $backupRoot
+    }
+
+    $totalDuration = (Get-Date) - $script:StartTime
+    $successCount = ($script:Results | Where-Object { $_.Success }).Count
+    Write-Log "═══════════════════════════════════════════════════════════════"
+    Write-Log "Итог: $successCount/$($script:Results.Count) успешно, длительность: $(Format-Duration $totalDuration)"
+
+    # Telegram-уведомление
+    if (-not $NoTelegram -and $config.Telegram) {
+        $report = Build-TelegramReport -Config $config -Results $script:Results -TotalDuration $totalDuration -IsDryRun $DryRun
+        Send-TelegramMessage -Text $report -TelegramConfig $config.Telegram -Proxy $telegramProxy | Out-Null
+    } elseif ($NoTelegram) {
+        Write-Log 'Telegram: отключён параметром -NoTelegram.'
+    }
+
+    # Код выхода: 0 — все успешно, 1 — есть ошибки
+    $exitCode = 0
+    if ($successCount -eq $script:Results.Count) { $exitCode = 0 } else { $exitCode = 1 }
+    if ($mutex) { try { $mutex.ReleaseMutex() } catch { } }
+    exit $exitCode
+
+} catch {
+    Write-Log "КРИТИЧЕСКАЯ ОШИБКА: $($_.Exception.Message)" 'ERROR'
+    Write-Log $_.ScriptStackTrace 'ERROR'
+    if ($mutex) { try { $mutex.ReleaseMutex() } catch { } }
+
+    # Попытка отправить критическое уведомление
+    try {
+        if ($config -and $config.Telegram -and -not $NoTelegram) {
+            $critText = "❌ <b>Критическая ошибка бекапа 1С</b>`n📅 $(Get-Date -Format 'dd.MM.yyyy HH:mm')`n<code>$(Escape-Html $_.Exception.Message)</code>`n`nСмотрите лог на сервере."
+            Send-TelegramMessage -Text $critText -TelegramConfig $config.Telegram -Proxy $telegramProxy | Out-Null
+        }
+    } catch { }
+
+    exit 1
+}

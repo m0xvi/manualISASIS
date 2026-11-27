@@ -1,0 +1,41 @@
+{
+  "BackupRoot": "D:\\Backup\\1C",
+  "RetentionDays": 21,
+
+  "Safety": {
+    "UseVss": true,
+    "AllowUnsafeCopy": false
+  },
+
+  "Telegram": {
+    "BotToken": "1234567890:AAxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    "ChatId": "123456789",
+    "ThreadId": null,
+    "Proxy": "http://127.0.0.1:1080"
+  },
+
+  "Databases": [
+    {
+      "Name": "Бухгалтерия",
+      "Type": "File",
+      "FilePath": "D:\\1C\\Accounting\\1Cv8.1CD",
+      "Compress": true,
+      "UseVss": true,
+      "AllowUnsafeCopy": false
+    },
+    {
+      "Name": "Зарплата и кадры",
+      "Type": "File",
+      "FilePath": "D:\\1C\\Salary\\1Cv8.1CD",
+      "Compress": true,
+      "UseVss": true,
+      "AllowUnsafeCopy": false
+    },
+    {
+      "Name": "Управление предприятием",
+      "Type": "File",
+      "FilePath": "D:\\1C\\UT",
+      "Compress": true
+    }
+  ]
+}
