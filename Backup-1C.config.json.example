@@ -4,7 +4,8 @@
 
   "Safety": {
     "UseVss": true,
-    "AllowUnsafeCopy": false
+    "AllowUnsafeCopy": false,
+    "Stop1CSessions": true
   },
 
   "Telegram": {

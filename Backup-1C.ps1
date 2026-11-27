@@ -1,4 +1,4 @@
-﻿\xef\xbb\xbf<#
+﻿\xef\xbb\xbf\xef\xbb\xbf<#
 .SYNOPSIS
     Ежедневный бекап баз 1С с уведомлением в Telegram (Windows Server 2022).
 
@@ -200,6 +200,65 @@ function Get-1CProcessesForBase {
     return $found
 }
 
+function Get-Prop {
+    param($Object, [string]$Name)
+    # Безопасное чтение свойства: вернёт $null, если свойства нет.
+    # Надо, потому что Set-StrictMode бросает ошибку при обращении
+    # к несуществующему свойству JSON-объекта.
+    if ($null -eq $Object) { return $null }
+    $prop = $Object.PSObject.Properties[$Name]
+    if ($null -eq $prop) { return $null }
+    return $prop.Value
+}
+
+function Stop-1CProcessesForBase {
+    param(
+        [Parameter(Mandatory = $true)][string]$BasePath,
+        [int]$WaitSeconds = 5
+    )
+    # Принудительно завершает процессы 1С, связанные с этой базой
+    # (по пути в командной строке). Используется перед выгрузкой .dt,
+    # чтобы база была свободна, и после — чтобы не оставлять повисшие процессы.
+    $procs = Get-1CProcessesForBase -BasePath $BasePath
+    if ($procs.Count -eq 0) {
+        Write-Log "1С: для $BasePath нет активных сессий."
+        return
+    }
+
+    Write-Log "1С: завершаю $($procs.Count) сессий для $BasePath (PID: $($procs.Id -join ', '))" 'WARN'
+    $stopped = 0
+    foreach ($proc in $procs) {
+        try {
+            Stop-Process -Id $proc.Id -Force -ErrorAction Stop
+            $stopped++
+            Write-Log "1С: процесс $($proc.Id) ($($proc.Name)) завершен." 'WARN'
+        } catch {
+            Write-Log "1С: не удалось завершить процесс $($proc.Id): $($_.Exception.Message)" 'WARN'
+        }
+    }
+
+    # Подождём, чтобы 1С отпустила файлы базы и завершающиеся процессы ушли
+    if ($stopped -gt 0) {
+        Start-Sleep -Seconds $WaitSeconds
+        # Повторная проверка: не осталось ли процессов
+        $remain = Get-1CProcessesForBase -BasePath $BasePath
+        if ($remain.Count -gt 0) {
+            Write-Log "1С: после завершения остались процессы: $($remain.Id -join ', ') — повторная попытка." 'WARN'
+            foreach ($proc in $remain) {
+                try {
+                    Stop-Process -Id $proc.Id -Force -ErrorAction Stop
+                    Write-Log "1С: повторное завершение процесса $($proc.Id)." 'WARN'
+                } catch {
+                    Write-Log "1С: не удалось повторно завершить процесс $($proc.Id): $($_.Exception.Message)" 'WARN'
+                }
+            }
+            Start-Sleep -Seconds $WaitSeconds
+        } else {
+            Write-Log "1С: все сессии для $BasePath завершены."
+        }
+    }
+}
+
 function Get-FolderSizeBytes {
     param([Parameter(Mandatory = $true)][string]$Path)
     try {
@@ -296,8 +355,8 @@ function Send-TelegramMessage {
         [int]$MaxRetries = 3
     )
 
-    $botToken = $TelegramConfig.BotToken
-    $chatId   = $TelegramConfig.ChatId
+    $botToken = Get-Prop -Object $TelegramConfig -Name 'BotToken'
+    $chatId   = Get-Prop -Object $TelegramConfig -Name 'ChatId'
 
     if ([string]::IsNullOrWhiteSpace($botToken) -or [string]::IsNullOrWhiteSpace($chatId)) {
         Write-Log 'Telegram: не заданы BotToken или ChatId, уведомление пропущено.' 'WARN'
@@ -309,8 +368,8 @@ function Send-TelegramMessage {
     # Прокси: из конфига (Telegram.Proxy) или из параметра -Proxy.
     # В России без прокси api.telegram.org не доступен.
     $proxy = $Proxy
-    if ([string]::IsNullOrWhiteSpace($proxy) -and $TelegramConfig.Proxy) {
-        $proxy = $TelegramConfig.Proxy
+    if ([string]::IsNullOrWhiteSpace($proxy) -and (Get-Prop -Object $TelegramConfig -Name 'Proxy')) {
+        $proxy = Get-Prop -Object $TelegramConfig -Name 'Proxy'
     }
     if (-not [string]::IsNullOrWhiteSpace($proxy)) {
         Write-Log "Telegram: прокси включено: $proxy" 'INFO'
@@ -322,8 +381,9 @@ function Send-TelegramMessage {
         parse_mode               = 'HTML'
         disable_web_page_preview = $true
     }
-    if ($TelegramConfig.ThreadId) {
-        $bodyObj['message_thread_id'] = [int]$TelegramConfig.ThreadId
+    $threadId = Get-Prop -Object $TelegramConfig -Name 'ThreadId'
+    if ($threadId) {
+        $bodyObj['message_thread_id'] = [int]$threadId
     }
 
     $bodyJson = $bodyObj | ConvertTo-Json -Compress
@@ -409,7 +469,7 @@ function Backup-SqlDatabase {
         [Parameter(Mandatory = $true)][string]$Timestamp
     )
 
-    $dbName = $DbConfig.DbName
+    $dbName = Get-Prop -Object $DbConfig -Name 'DbName'
     $bakFile = Join-Path $BackupDir "$Timestamp.bak"
     $finalFile = $bakFile
 
@@ -424,13 +484,17 @@ WITH INIT, COMPRESSION, CHECKSUM, STATS 10;
 "@
 
     # Строка подключения
-    $server = $SqlConfig.Server
-    if ($SqlConfig.Instance) { $server = "$server\$($SqlConfig.Instance)" }
+    $server = Get-Prop -Object $SqlConfig -Name 'Server'
+    $sqlInstance = Get-Prop -Object $SqlConfig -Name 'Instance'
+    if ($sqlInstance) { $server = "$server\$sqlInstance" }
 
-    if ($SqlConfig.UseWindowsAuth) {
+    $useWinAuth = Get-Prop -Object $SqlConfig -Name 'UseWindowsAuth'
+    if ($useWinAuth) {
         $connString = "Server=$server;Database=master;Integrated Security=True;Connect Timeout=30;"
     } else {
-        $connString = "Server=$server;Database=master;User Id=$($SqlConfig.User);Password=$($SqlConfig.Password);Connect Timeout=30;"
+        $sqlUser = Get-Prop -Object $SqlConfig -Name 'User'
+        $sqlPass = Get-Prop -Object $SqlConfig -Name 'Password'
+        $connString = "Server=$server;Database=master;User Id=$sqlUser;Password=$sqlPass;Connect Timeout=30;"
     }
 
     Write-Log "SQL бекап: $dbName → $bakFile"
@@ -455,7 +519,8 @@ WITH INIT, COMPRESSION, CHECKSUM, STATS 10;
     if ($size -eq 0) { throw "Файл бекапа пустой: $bakFile" }
 
     # Сжатие
-    if ($DbConfig.Compress -ne $false) {
+    $compressSql = Get-Prop -Object $DbConfig -Name 'Compress'
+    if ($compressSql -ne $false) {
         $zipFile = "$bakFile.zip"
         Write-Log "Сжатие: $bakFile → $zipFile"
         Compress-BackupFile -SourceFile $bakFile -DestFile $zipFile
@@ -479,7 +544,7 @@ function Backup-FileDatabase {
         [bool]$AllowUnsafeCopy = $false
     )
 
-    $src = $DbConfig.FilePath
+    $src = Get-Prop -Object $DbConfig -Name 'FilePath'
     if (-not (Test-Path -LiteralPath $src)) {
         throw "Исходный путь не найден: $src"
     }
@@ -585,7 +650,8 @@ function Backup-FileDatabase {
             }
             Write-Log "Проверка целостности OK: $copySize байт"
 
-            if ($DbConfig.Compress -ne $false) {
+            $compressFile = Get-Prop -Object $DbConfig -Name 'Compress'
+            if ($compressFile -ne $false) {
                 $zipFile = "$destFile.zip"
                 Write-Log "Сжатие: $destFile → $zipFile"
                 Compress-BackupFile -SourceFile $destFile -DestFile $zipFile
@@ -644,22 +710,27 @@ function Backup-DtDatabase {
     param(
         [Parameter(Mandatory = $true)]$DbConfig,
         [Parameter(Mandatory = $true)][string]$BackupDir,
-        [Parameter(Mandatory = $true)][string]$Timestamp
+        [Parameter(Mandatory = $true)][string]$Timestamp,
+        [bool]$Stop1CSessions = $true
     )
 
-    $oneCPath = Get-1CExePath -ConfiguredPath $DbConfig.OneCPath
+    $oneCPath = Get-1CExePath -ConfiguredPath (Get-Prop -Object $DbConfig -Name 'OneCPath')
     Write-Log "1С путь: $oneCPath"
 
-    $basePath = $DbConfig.FilePath
+    $basePath = Get-Prop -Object $DbConfig -Name 'FilePath'
     if (-not (Test-Path -LiteralPath $basePath)) {
         throw "Путь к базе не найден: $basePath"
     }
 
-    # Проверка: есть ли активные процессы 1С с этой базой — выгрузка в консольном
-    # режиме не удастся, если база занята другими сессиями.
-    $running = Get-1CProcessesForBase -BasePath $basePath
-    if ($running.Count -gt 0) {
-        Write-Log "Учётка: активны процессы 1С для $basePath: $($running.Id -join ', '). Выгрузка может завершиться ошибкой — 1С не позволяет открыть занятую базу в консольном режиме." 'WARN'
+    # Принудительное завершение сессий 1С для этой базы перед выгрузкой .dt.
+    # Без этого выгрузка в консольном режиме завершится ошибкой, если база занята.
+    if ($Stop1CSessions) {
+        Stop-1CProcessesForBase -BasePath $basePath
+    } else {
+        $running = Get-1CProcessesForBase -BasePath $basePath
+        if ($running.Count -gt 0) {
+            Write-Log "ВНИМАНИЕ: активны процессы 1С для $basePath: $($running.Id -join ', '). Выгрузка может завершиться ошибкой — 1С не позволяет открыть занятую базу в консольном режиме." 'WARN'
+        }
     }
 
     $dtFile = Join-Path $BackupDir "$Timestamp.dt"
@@ -673,8 +744,10 @@ function Backup-DtDatabase {
         '/F', "`"$basePath`"",
         '/C', "`"$command`""
     )
-    if ($DbConfig.User) { $oneCArgs += @('/N', "`"$($DbConfig.User)`"") }
-    if ($DbConfig.Password) { $oneCArgs += @('/P', "`"$($DbConfig.Password)`"") }
+    $user = Get-Prop -Object $DbConfig -Name 'User'
+    $pass = Get-Prop -Object $DbConfig -Name 'Password'
+    if ($user) { $oneCArgs += @('/N', "`"$user`"") }
+    if ($pass) { $oneCArgs += @('/P', "`"$pass`"") }
 
     Write-Log "1С выгрузка (.dt): $basePath → $dtFile"
     Write-Log "Команда: $oneCPath $($oneCArgs -join ' ')"
@@ -683,7 +756,8 @@ function Backup-DtDatabase {
     # по истечении DtTimeoutMinutes (default 60), чтобы скрипт не висел.
     # Уничтожаются только процесс, запущенный этим скриптом — ворки пользователей не трогаем.
     $dtTimeout = 60
-    if ($DbConfig.DtTimeoutMinutes) { $dtTimeout = [int]$DbConfig.DtTimeoutMinutes }
+    $dtTimeoutRaw = Get-Prop -Object $DbConfig -Name 'DtTimeoutMinutes'
+    if ($dtTimeoutRaw) { $dtTimeout = [int]$dtTimeoutRaw }
     $dtProcess = $null
     $dtJob = $null
     $dtStart = Get-Date
@@ -719,6 +793,13 @@ function Backup-DtDatabase {
         }
         throw "1С выгрузка завершилась с кодом $code"
     }
+
+    # Принудительное завершение сессий 1С ПОСЛЕ выгрузки — чтобы не оставлять
+    # повисшие процессы 1С после завершения дампа.
+    if ($Stop1CSessions) {
+        Stop-1CProcessesForBase -BasePath $basePath
+    }
+
     if (-not (Test-Path -LiteralPath $dtFile)) {
         throw "Файл выгрузки не создан: $dtFile"
     }
@@ -727,7 +808,8 @@ function Backup-DtDatabase {
     if ($size -eq 0) { throw "Файл выгрузки пустой: $dtFile" }
 
     $finalFile = $dtFile
-    if ($DbConfig.Compress -ne $false) {
+    $compressDt = Get-Prop -Object $DbConfig -Name 'Compress'
+    if ($compressDt -ne $false) {
         $zipFile = "$dtFile.zip"
         Write-Log "Сжатие: $dtFile → $zipFile"
         Compress-BackupFile -SourceFile $dtFile -DestFile $zipFile
@@ -910,15 +992,17 @@ try {
     Write-Log "Конфигурация: $ConfigPath"
     $config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
 
-    $backupRoot = $config.BackupRoot
+    $backupRoot = Get-Prop -Object $config -Name 'BackupRoot'
     if ([string]::IsNullOrWhiteSpace($backupRoot)) { throw 'В конфиге не задан BackupRoot' }
     # Ротация: по умолчанию 21 день (3 недели)
-    $retentionDays = if ($config.RetentionDays) { [int]$config.RetentionDays } else { 21 }
+    $retentionRaw = Get-Prop -Object $config -Name 'RetentionDays'
+    $retentionDays = if ($retentionRaw) { [int]$retentionRaw } else { 21 }
 
     # Прокси для Telegram: приоритет у параметра -Proxy, иначе Telegram.Proxy из конфига
     $telegramProxy = $Proxy
-    if ([string]::IsNullOrWhiteSpace($telegramProxy) -and $config.Telegram -and $config.Telegram.Proxy) {
-        $telegramProxy = $config.Telegram.Proxy
+    $telegramObj = Get-Prop -Object $config -Name 'Telegram'
+    if ([string]::IsNullOrWhiteSpace($telegramProxy) -and $telegramObj -and (Get-Prop -Object $telegramObj -Name 'Proxy')) {
+        $telegramProxy = Get-Prop -Object $telegramObj -Name 'Proxy'
     }
     if (-not [string]::IsNullOrWhiteSpace($telegramProxy)) {
         Write-Log 'Telegram: прокси: $telegramProxy' 'INFO'
@@ -941,7 +1025,8 @@ try {
     # Проверка Telegram
     if ($TestTelegram) {
         $testText = "🔔 <b>Тест уведомления</b>`n📅 $(Get-Date -Format 'dd.MM.yyyy HH:mm')`nСкрипт бекапа 1С работает корректно."
-        $ok = Send-TelegramMessage -Text $testText -TelegramConfig $config.Telegram -Proxy $telegramProxy
+        $telegramObjTest = Get-Prop -Object $config -Name 'Telegram'
+        $ok = Send-TelegramMessage -Text $testText -TelegramConfig $telegramObjTest -Proxy $telegramProxy
         if ($ok) { Write-Log 'Тест Telegram: успешно.' 'OK'; exit 0 }
         else { Write-Log 'Тест Telegram: не удалось.' 'ERROR'; exit 1 }
     }
@@ -950,7 +1035,7 @@ try {
     Test-DiskSpace -Path $backupRoot | Out-Null
 
     $timestamp = Get-Date -Format 'yyyy-MM-dd_HH-mm-ss'
-    $databases = @($config.Databases)
+    $databases = @(Get-Prop -Object $config -Name 'Databases')
     if (-not $databases -or $databases.Count -eq 0) {
         throw 'В конфиге не задан ни одной базы (Databases пуст)'
     }
@@ -958,8 +1043,8 @@ try {
     Write-Log "Баз к бекапу: $($databases.Count)"
 
     foreach ($db in $databases) {
-        $dbName = $db.Name
-        $dbType = $db.Type
+        $dbName = Get-Prop -Object $db -Name 'Name'
+        $dbType = Get-Prop -Object $db -Name 'Type'
         $dbStart = Get-Date
 
         # Папка для этой базы
@@ -974,17 +1059,25 @@ try {
         # Безопасные дефолты: UseVss=true по умолчанию (запрет копирования при активной 1С)
         # Параметры Safety читаются как с верхнего уровня конфига, так и из блока "Safety"
         $safetyConfig = $config
-        if ($null -ne $config.Safety) { $safetyConfig = $config.Safety }
+        if ($null -ne (Get-Prop -Object $config -Name 'Safety')) { $safetyConfig = (Get-Prop -Object $config -Name 'Safety') }
         $useVss = $true
-        if ($null -ne $safetyConfig.UseVss) { $useVss = [bool]$safetyConfig.UseVss }
-        if ($null -ne $config.UseVss) { $useVss = [bool]$config.UseVss }
-        if ($null -ne $db.UseVss) { $useVss = [bool]$db.UseVss }
+        if ($null -ne (Get-Prop -Object $safetyConfig -Name 'UseVss')) { $useVss = [bool](Get-Prop -Object $safetyConfig -Name 'UseVss') }
+        if ($null -ne (Get-Prop -Object $config -Name 'UseVss')) { $useVss = [bool](Get-Prop -Object $config -Name 'UseVss') }
+        if ($null -ne (Get-Prop -Object $db -Name 'UseVss')) { $useVss = [bool](Get-Prop -Object $db -Name 'UseVss') }
         $allowUnsafe = $false
-        if ($null -ne $safetyConfig.AllowUnsafeCopy) { $allowUnsafe = [bool]$safetyConfig.AllowUnsafeCopy }
-        if ($null -ne $config.AllowUnsafeCopy) { $allowUnsafe = [bool]$config.AllowUnsafeCopy }
-        if ($null -ne $db.AllowUnsafeCopy) { $allowUnsafe = [bool]$db.AllowUnsafeCopy }
+        if ($null -ne (Get-Prop -Object $safetyConfig -Name 'AllowUnsafeCopy')) { $allowUnsafe = [bool](Get-Prop -Object $safetyConfig -Name 'AllowUnsafeCopy') }
+        if ($null -ne (Get-Prop -Object $config -Name 'AllowUnsafeCopy')) { $allowUnsafe = [bool](Get-Prop -Object $config -Name 'AllowUnsafeCopy') }
+        if ($null -ne (Get-Prop -Object $db -Name 'AllowUnsafeCopy')) { $allowUnsafe = [bool](Get-Prop -Object $db -Name 'AllowUnsafeCopy') }
+        # Принудительное завершение сессий 1С перед/после DT-выгрузки.
+        # По умолчанию true (чтобы выгрузка .dt всегда могла пройти).
+        # Можно отключить: Safety.Stop1CSessions = false или на уровне базы.
+        $stop1c = $true
+        if ($null -ne (Get-Prop -Object $safetyConfig -Name 'Stop1CSessions')) { $stop1c = [bool](Get-Prop -Object $safetyConfig -Name 'Stop1CSessions') }
+        if ($null -ne (Get-Prop -Object $config -Name 'Stop1CSessions')) { $stop1c = [bool](Get-Prop -Object $config -Name 'Stop1CSessions') }
+        if ($null -ne (Get-Prop -Object $db -Name 'Stop1CSessions')) { $stop1c = [bool](Get-Prop -Object $db -Name 'Stop1CSessions') }
 
         if ($dbType -eq 'File') { Write-Log "Безопасность: UseVss=$useVss, AllowUnsafeCopy=$allowUnsafe" }
+        if ($dbType -eq 'DT') { Write-Log "1С завершение сессий перед/после выгрузки: $stop1c" }
 
         if ($DryRun) {
             # Только проверка доступности
@@ -992,16 +1085,21 @@ try {
             try {
                 switch ($dbType) {
                     'SQL' {
-                        if (-not $db.DbName) { throw 'Не задан DbName' }
-                        $checkMsg = "SQL база '$($db.DbName)' на сервере '$($config.SqlServer.Server)'"
+                        $sqlDbName = Get-Prop -Object $db -Name 'DbName'
+                        if (-not $sqlDbName) { throw 'Не задан DbName' }
+                        $sqlServer = Get-Prop -Object $config -Name 'SqlServer'
+                        $sqlServerName = if ($sqlServer) { Get-Prop -Object $sqlServer -Name 'Server' } else { '?' }
+                        $checkMsg = "SQL база '$sqlDbName' на сервере '$sqlServerName'"
                     }
                     'File' {
-                        if (-not (Test-Path -LiteralPath $db.FilePath)) { throw "Путь не найден: $($db.FilePath)" }
-                        $checkMsg = "Файл/папка: $($db.FilePath)"
+                        $filePath = Get-Prop -Object $db -Name 'FilePath'
+                        if (-not (Test-Path -LiteralPath $filePath)) { throw "Путь не найден: $filePath" }
+                        $checkMsg = "Файл/папка: $filePath"
                     }
                     'DT' {
-                        if (-not (Test-Path -LiteralPath $db.FilePath)) { throw "Путь не найден: $($db.FilePath)" }
-                        $checkMsg = "1С база: $($db.FilePath)"
+                        $filePath = Get-Prop -Object $db -Name 'FilePath'
+                        if (-not (Test-Path -LiteralPath $filePath)) { throw "Путь не найден: $filePath" }
+                        $checkMsg = "1С база: $filePath"
                     }
                     default { throw "Неизвестный тип базы: $dbType (допустимо: SQL, File, DT)" }
                 }
@@ -1023,9 +1121,9 @@ try {
         # Реальный бекап
         try {
             $result = switch ($dbType) {
-                'SQL'  { Backup-SqlDatabase -DbConfig $db -SqlConfig $config.SqlServer -BackupDir $dbBackupDir -Timestamp $timestamp }
+                'SQL'  { Backup-SqlDatabase -DbConfig $db -SqlConfig (Get-Prop -Object $config -Name 'SqlServer') -BackupDir $dbBackupDir -Timestamp $timestamp }
                 'File' { Backup-FileDatabase -DbConfig $db -BackupDir $dbBackupDir -Timestamp $timestamp -UseVss $useVss -AllowUnsafeCopy $allowUnsafe }
-                'DT'   { Backup-DtDatabase -DbConfig $db -BackupDir $dbBackupDir -Timestamp $timestamp }
+                'DT'   { Backup-DtDatabase -DbConfig $db -BackupDir $dbBackupDir -Timestamp $timestamp -Stop1CSessions $stop1c }
                 default { throw "Неизвестный тип базы: $dbType (допустимо: SQL, File, DT)" }
             }
             $duration = (Get-Date) - $dbStart
@@ -1056,9 +1154,10 @@ try {
     Write-Log "Итог: $successCount/$($script:Results.Count) успешно, длительность: $(Format-Duration $totalDuration)"
 
     # Telegram-уведомление
-    if (-not $NoTelegram -and $config.Telegram) {
+    $telegramObjMain = Get-Prop -Object $config -Name 'Telegram'
+    if (-not $NoTelegram -and $telegramObjMain) {
         $report = Build-TelegramReport -Config $config -Results $script:Results -TotalDuration $totalDuration -IsDryRun $DryRun
-        Send-TelegramMessage -Text $report -TelegramConfig $config.Telegram -Proxy $telegramProxy | Out-Null
+        Send-TelegramMessage -Text $report -TelegramConfig $telegramObjMain -Proxy $telegramProxy | Out-Null
     } elseif ($NoTelegram) {
         Write-Log 'Telegram: отключён параметром -NoTelegram.'
     }
@@ -1076,9 +1175,10 @@ try {
 
     # Попытка отправить критическое уведомление
     try {
-        if ($config -and $config.Telegram -and -not $NoTelegram) {
+        $telegramObjCrit = Get-Prop -Object $config -Name 'Telegram'
+        if ($config -and $telegramObjCrit -and -not $NoTelegram) {
             $critText = "❌ <b>Критическая ошибка бекапа 1С</b>`n📅 $(Get-Date -Format 'dd.MM.yyyy HH:mm')`n<code>$(Escape-Html $_.Exception.Message)</code>`n`nСмотрите лог на сервере."
-            Send-TelegramMessage -Text $critText -TelegramConfig $config.Telegram -Proxy $telegramProxy | Out-Null
+            Send-TelegramMessage -Text $critText -TelegramConfig $telegramObjCrit -Proxy $telegramProxy | Out-Null
         }
     } catch { }
 
