@@ -1,11 +1,18 @@
-﻿<#
+﻿\xef\xbb\xbf<#
 .SYNOPSIS
     Ежедневный бекап баз 1С с уведомлением в Telegram (Windows Server 2022).
 
 .DESCRIPTION
     Скрипт выполняет бекап нескольких баз 1С и отправляет сводный отчёт в Telegram.
 
-    Основной сценарий — файловые базы (File): копирование 1Cv8.1CD или папки базы.
+    Основной сценарий — бекап баз 1С в формате .dt: выгрузка через
+    консоль 1С:Предприятие (команда ВыгрузитьИнформационнуюБазу).
+    Это дамп базы — стандартный формат резервного копирования 1С,
+    который можно восстановить в любой версии 1С:Предприятие.
+
+    Дополнительно поддерживается:
+      - File — копирование файла 1Cv8.1CD (файловая база) или папки базы
+      - SQL — бекап через SQL Server (BACKUP DATABASE, с компрессией и CHECKSUM)
 
     БЕЗОПАСНОСТЬ (чтобы не зависала 1С и конфигуратор):
       - Для файловых баз по умолчанию используется VSS-снимок тома (UseVss=true):
@@ -602,8 +609,37 @@ function Backup-FileDatabase {
 }
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Бекап через 1С:Предприятие (.dt)
+# Бекап через 1С:Предприятие в формате .dt (основной сценарий)
 # ─────────────────────────────────────────────────────────────────────────────
+function Get-1CExePath {
+    param([string]$ConfiguredPath)
+
+    # 1) Если путь задан в конфиге — используем его
+    if (-not [string]::IsNullOrWhiteSpace($ConfiguredPath)) {
+        if (Test-Path -LiteralPath $ConfiguredPath) { return $ConfiguredPath }
+        throw "Не найден путь к 1cv8.exe, указанный в конфиге: $ConfiguredPath"
+    }
+
+    # 2) Автоопределение: ищем самый новый 1cv8.exe в обычных путях установки
+    $candidates = @(
+        'C:\Program Files\1cv8\*\bin\1cv8.exe',
+        'C:\Program Files (x86)\1cv8\*\bin\1cv8.exe',
+        'C:\Program Files\1cv8\*\bin\1cv8c.exe'
+    )
+    $found = @()
+    foreach ($pattern in $candidates) {
+        try {
+            $found += Get-ChildItem -LiteralPath $pattern -ErrorAction SilentlyContinue
+        } catch { }
+    }
+    if ($found.Count -eq 0) {
+        throw "Не найден исполняемый файл 1cv8.exe. Укажите OneCPath в конфиге."
+    }
+    # Выбираем по версии — самый новый
+    $best = $found | Sort-Object { $_.DirectoryName -split '\' | Select-Object -Last 1 } -Descending | Select-Object -First 1
+    return $best.FullName
+}
+
 function Backup-DtDatabase {
     param(
         [Parameter(Mandatory = $true)]$DbConfig,
@@ -611,10 +647,19 @@ function Backup-DtDatabase {
         [Parameter(Mandatory = $true)][string]$Timestamp
     )
 
-    $oneCPath = $DbConfig.OneCPath
-    if (-not $oneCPath) { $oneCPath = 'C:\Program Files\1cv8\8.3.24\bin\1cv8.exe' }
-    if (-not (Test-Path -LiteralPath $oneCPath)) {
-        throw "Не найден исполняемый файл 1С: $oneCPath (укажите OneCPath в конфиге)"
+    $oneCPath = Get-1CExePath -ConfiguredPath $DbConfig.OneCPath
+    Write-Log "1С путь: $oneCPath"
+
+    $basePath = $DbConfig.FilePath
+    if (-not (Test-Path -LiteralPath $basePath)) {
+        throw "Путь к базе не найден: $basePath"
+    }
+
+    # Проверка: есть ли активные процессы 1С с этой базой — выгрузка в консольном
+    # режиме не удастся, если база занята другими сессиями.
+    $running = Get-1CProcessesForBase -BasePath $basePath
+    if ($running.Count -gt 0) {
+        Write-Log "Учётка: активны процессы 1С для $basePath: $($running.Id -join ', '). Выгрузка может завершиться ошибкой — 1С не позволяет открыть занятую базу в консольном режиме." 'WARN'
     }
 
     $dtFile = Join-Path $BackupDir "$Timestamp.dt"
@@ -625,13 +670,13 @@ function Backup-DtDatabase {
 
     $oneCArgs = @(
         'ENTERPRISE',
-        '/F', "`"$($DbConfig.FilePath)`"",
+        '/F', "`"$basePath`"",
         '/C', "`"$command`""
     )
     if ($DbConfig.User) { $oneCArgs += @('/N', "`"$($DbConfig.User)`"") }
     if ($DbConfig.Password) { $oneCArgs += @('/P', "`"$($DbConfig.Password)`"") }
 
-    Write-Log "1С выгрузка (.dt): $($DbConfig.FilePath) → $dtFile"
+    Write-Log "1С выгрузка (.dt): $basePath → $dtFile"
     Write-Log "Команда: $oneCPath $($oneCArgs -join ' ')"
 
     # Запуск с тайм-аутом: фоновый воркер завершает дочерний процесс выгрузки
@@ -668,7 +713,11 @@ function Backup-DtDatabase {
         throw "1С выгрузка не завершилась за $dtTimeout мин."
     }
     if ($dtProcess -and $dtProcess.ExitCode -ne 0) {
-        throw "1С выгрузка завершилась с кодом $($dtProcess.ExitCode)"
+        $code = $dtProcess.ExitCode
+        if ($code -eq 1) {
+            throw "1С выгрузка завершилась с ошибкой: база занята другими сессиями 1С, или неверный путь/права. (код $code)"
+        }
+        throw "1С выгрузка завершилась с кодом $code"
     }
     if (-not (Test-Path -LiteralPath $dtFile)) {
         throw "Файл выгрузки не создан: $dtFile"

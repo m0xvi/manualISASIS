@@ -17,25 +17,30 @@
   "Databases": [
     {
       "Name": "Бухгалтерия",
-      "Type": "File",
-      "FilePath": "D:\\1C\\Accounting\\1Cv8.1CD",
+      "Type": "DT",
+      "FilePath": "D:\\1C\\Accounting",
       "Compress": true,
-      "UseVss": true,
-      "AllowUnsafeCopy": false
+      "OneCPath": "",
+      "User": "Администратор",
+      "Password": "",
+      "DtTimeoutMinutes": 120
     },
     {
       "Name": "Зарплата и кадры",
-      "Type": "File",
-      "FilePath": "D:\\1C\\Salary\\1Cv8.1CD",
+      "Type": "DT",
+      "FilePath": "D:\\1C\\Salary",
       "Compress": true,
-      "UseVss": true,
-      "AllowUnsafeCopy": false
+      "OneCPath": "",
+      "User": "Администратор",
+      "Password": "",
+      "DtTimeoutMinutes": 120
     },
     {
       "Name": "Управление предприятием",
-      "Type": "File",
+      "Type": "DT",
       "FilePath": "D:\\1C\\UT",
-      "Compress": true
+      "Compress": true,
+      "DtTimeoutMinutes": 180
     }
   ]
 }
