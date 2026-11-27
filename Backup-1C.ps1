@@ -1,4 +1,4 @@
-﻿<#
+\xef\xbb\xbf<#
 .SYNOPSIS
     Ежедневный бекап баз 1С с уведомлением в Telegram (Windows Server 2022).
 
@@ -280,6 +280,31 @@ function Get-FreeSpaceBytes {
         return [long]$drive.Free
     } catch {
         return $null
+    }
+}
+
+function Read-JsonConfig {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    $raw = Get-Content -LiteralPath $Path -Raw -Encoding UTF8
+
+    try {
+        return $raw | ConvertFrom-Json
+    } catch {
+        # JSON содержит некорректные escape-последовательности.
+        # Самая частая причина: одинарные обратные слэши в Windows-путях
+        # (например E:\1C\base). В JSON их нужно писать двойными (\\).
+        # Пытаемся автоматически исправить: все «неэскейпленные» слэши,
+        # которые не precede допустимый escape-символ, заменяем на двойные.
+        Write-Log "JSON: ошибка разбора конфига. Пытаюсь автоматически исправить escape-последовательности..." 'WARN'
+        $fixed = $raw -replace '(?<!\\)\\(?![\\/bfnrtu"\r\n\t])', '\\\\'
+        if ($fixed -ne $raw) {
+            Write-Log "JSON: одинарные обратные слэши заменены на двойные (автоисправление). Конфиг будет использовать исправленную версию." 'WARN'
+            try {
+                return $fixed | ConvertFrom-Json
+            } catch { }
+        }
+        throw "Не удалось разобрать JSON-конфиг $Path. Проверьте escape-последовательности: в Windows-путях используйте двойные обратные слэши (например \"D:\\\\1C\\\\base\"), а не одинарные. Оригинальная ошибка: $($_.Exception.Message)"
     }
 }
 
@@ -990,7 +1015,7 @@ try {
         throw "Файл конфигурации не найден: $ConfigPath. Создайте его на основе Backup-1C.config.json.example"
     }
     Write-Log "Конфигурация: $ConfigPath"
-    $config = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    $config = Read-JsonConfig -Path $ConfigPath
 
     $backupRoot = Get-Prop -Object $config -Name 'BackupRoot'
     if ([string]::IsNullOrWhiteSpace($backupRoot)) { throw 'В конфиге не задан BackupRoot' }
