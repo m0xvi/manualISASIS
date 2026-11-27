@@ -376,7 +376,7 @@ function Send-TelegramMessage {
     param(
         [Parameter(Mandatory = $true)][string]$Text,
         [Parameter(Mandatory = $true)]$TelegramConfig,
-        [string]$Proxy,
+        [string]$TelegramProxy,
         [int]$MaxRetries = 3
     )
 
@@ -392,7 +392,7 @@ function Send-TelegramMessage {
 
     # Прокси: из конфига (Telegram.Proxy) или из параметра -Proxy.
     # В России без прокси api.telegram.org не доступен.
-    $proxy = $Proxy
+    $proxy = $TelegramProxy
     if ([string]::IsNullOrWhiteSpace($proxy) -and (Get-Prop -Object $TelegramConfig -Name 'Proxy')) {
         $proxy = Get-Prop -Object $TelegramConfig -Name 'Proxy'
     }
@@ -1030,7 +1030,7 @@ try {
         $telegramProxy = Get-Prop -Object $telegramObj -Name 'Proxy'
     }
     if (-not [string]::IsNullOrWhiteSpace($telegramProxy)) {
-        Write-Log 'Telegram: прокси: $telegramProxy' 'INFO'
+        Write-Log "Telegram: прокси: $telegramProxy" 'INFO'
     }
 
     # Папки бекапов и логов
@@ -1051,7 +1051,7 @@ try {
     if ($TestTelegram) {
         $testText = "🔔 <b>Тест уведомления</b>`n📅 $(Get-Date -Format 'dd.MM.yyyy HH:mm')`nСкрипт бекапа 1С работает корректно."
         $telegramObjTest = Get-Prop -Object $config -Name 'Telegram'
-        $ok = Send-TelegramMessage -Text $testText -TelegramConfig $telegramObjTest -Proxy $telegramProxy
+        $ok = Send-TelegramMessage -Text $testText -TelegramConfig $telegramObjTest -TelegramProxy $telegramProxy
         if ($ok) { Write-Log 'Тест Telegram: успешно.' 'OK'; exit 0 }
         else { Write-Log 'Тест Telegram: не удалось.' 'ERROR'; exit 1 }
     }
@@ -1180,9 +1180,10 @@ try {
 
     # Telegram-уведомление
     $telegramObjMain = Get-Prop -Object $config -Name 'Telegram'
+    if (-not [string]::IsNullOrWhiteSpace($telegramProxy)) { Write-Log "Telegram: прокси для отправки: '$telegramProxy'" 'INFO' }
     if (-not $NoTelegram -and $telegramObjMain) {
         $report = Build-TelegramReport -Config $config -Results $script:Results -TotalDuration $totalDuration -IsDryRun $DryRun
-        Send-TelegramMessage -Text $report -TelegramConfig $telegramObjMain -Proxy $telegramProxy | Out-Null
+        Send-TelegramMessage -Text $report -TelegramConfig $telegramObjMain -TelegramProxy $telegramProxy | Out-Null
     } elseif ($NoTelegram) {
         Write-Log 'Telegram: отключён параметром -NoTelegram.'
     }
@@ -1203,7 +1204,7 @@ try {
         $telegramObjCrit = Get-Prop -Object $config -Name 'Telegram'
         if ($config -and $telegramObjCrit -and -not $NoTelegram) {
             $critText = "❌ <b>Критическая ошибка бекапа 1С</b>`n📅 $(Get-Date -Format 'dd.MM.yyyy HH:mm')`n<code>$(Escape-Html $_.Exception.Message)</code>`n`nСмотрите лог на сервере."
-            Send-TelegramMessage -Text $critText -TelegramConfig $telegramObjCrit -Proxy $telegramProxy | Out-Null
+            Send-TelegramMessage -Text $critText -TelegramConfig $telegramObjCrit -TelegramProxy $telegramProxy | Out-Null
         }
     } catch { }
 
