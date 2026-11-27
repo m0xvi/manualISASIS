@@ -304,7 +304,7 @@ function Read-JsonConfig {
                 return $fixed | ConvertFrom-Json
             } catch { }
         }
-        throw "Не удалось разобрать JSON-конфиг $Path. Проверьте escape-последовательности: в Windows-путях используйте двойные обратные слэши (например \"D:\\\\1C\\\\base\"), а не одинарные. Оригинальная ошибка: $($_.Exception.Message)"
+        throw "Не удалось разобрать JSON-конфиг $Path. Проверьте escape-последовательности: в Windows-путях используйте двойные обратные слэши (например `"D:\\1C\\base`"), а не одинарные. Оригинальная ошибка: $($_.Exception.Message)"
     }
 }
 
