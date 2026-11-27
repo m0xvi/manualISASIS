@@ -1,4 +1,4 @@
-\xef\xbb\xbf<#
+﻿\xef\xbb\xbf<#
 .SYNOPSIS
     Ежедневный бекап баз 1С с уведомлением в Telegram (Windows Server 2022).
 
