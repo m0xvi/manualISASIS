@@ -452,7 +452,7 @@ function Send-TelegramMessage {
                 }
             }
             $response = Invoke-RestMethod -Uri $url -Method Post -Body $bodyBytes -ContentType 'application/json; charset=utf-8' -TimeoutSec 30 @proxyArgs
-            if ($response.ok) {
+            if ($null -ne $response -and $response.ok) {
                 Write-Log 'Telegram: уведомление отправлено.' 'OK'
                 return $true
             } else {
@@ -527,6 +527,7 @@ function Backup-SqlDatabase {
     )
 
     $dbName = Get-Prop -Object $DbConfig -Name 'DbName'
+    if ([string]::IsNullOrWhiteSpace($dbName)) { throw "SQL: не задан DbName в конфиге для этой базы." }
     $bakFile = Join-Path $BackupDir "$Timestamp.bak"
     $finalFile = $bakFile
 
@@ -542,6 +543,7 @@ WITH INIT, COMPRESSION, CHECKSUM, STATS 10;
 
     # Строка подключения
     $server = Get-Prop -Object $SqlConfig -Name 'Server'
+    if ([string]::IsNullOrWhiteSpace($server)) { throw "SQL: не задан Server в конфиге SqlServer." }
     $sqlInstance = Get-Prop -Object $SqlConfig -Name 'Instance'
     if ($sqlInstance) { $server = "$server\$sqlInstance" }
 
@@ -551,6 +553,7 @@ WITH INIT, COMPRESSION, CHECKSUM, STATS 10;
     } else {
         $sqlUser = Get-Prop -Object $SqlConfig -Name 'User'
         $sqlPass = Get-Prop -Object $SqlConfig -Name 'Password'
+        if ([string]::IsNullOrWhiteSpace($sqlUser)) { throw "SQL: не задан User в конфиге SqlServer (либо включите UseWindowsAuth)." }
         $connString = "Server=$server;Database=master;User Id=$sqlUser;Password=$sqlPass;Connect Timeout=30;"
     }
 
@@ -572,7 +575,9 @@ WITH INIT, COMPRESSION, CHECKSUM, STATS 10;
         throw "Файл бекапа не создан: $bakFile"
     }
 
-    $size = (Get-Item -LiteralPath $bakFile).Length
+    $bakFileItem = Get-Item -LiteralPath $bakFile
+    if ($null -eq $bakFileItem) { throw "Файл бекапа не найден: $bakFile" }
+    $size = $bakFileItem.Length
     if ($size -eq 0) { throw "Файл бекапа пустой: $bakFile" }
 
     # Сжатие
@@ -583,7 +588,8 @@ WITH INIT, COMPRESSION, CHECKSUM, STATS 10;
         Compress-BackupFile -SourceFile $bakFile -DestFile $zipFile
         Remove-Item -LiteralPath $bakFile -Force
         $finalFile = $zipFile
-        $size = (Get-Item -LiteralPath $finalFile).Length
+        $finalItem = Get-Item -LiteralPath $finalFile
+        if ($null -ne $finalItem) { $size = $finalItem.Length }
     }
 
     return @{ File = $finalFile; SizeBytes = $size }
@@ -607,6 +613,7 @@ function Backup-FileDatabase {
     }
 
     $item = Get-Item -LiteralPath $src
+    if ($null -eq $item) { throw "Не удалось получить информацию о файле/папке: $src" }
     $destFile = $null
     $shadowId = $null
     $effectiveSrc = $src
@@ -625,6 +632,7 @@ function Backup-FileDatabase {
         if (Test-IsAdmin) {
             try {
                 $shadow = New-VssShadowCopy -Path $src
+                if ($null -eq $shadow) { throw "VSS: снимок не создан (пустой результат)." }
                 $shadowId = $shadow.ID
                 $effectiveSrc = $shadow.ShadowPath
                 $vssOk = $true
@@ -693,14 +701,17 @@ function Backup-FileDatabase {
             }
         } else {
             # Одиночный файл 1Cv8.1CD
-            $ext = [System.IO.Path]::GetExtension($effectiveSrc)
+            $ext = ''
+            if ($effectiveSrc) { $ext = [System.IO.Path]::GetExtension($effectiveSrc) }
             if ([string]::IsNullOrWhiteSpace($ext)) { $ext = '.1CD' }
             $destFile = Join-Path $BackupDir "$Timestamp$ext"
             Write-Log "Копирование файла: $effectiveSrc → $destFile"
             Copy-WithRetry -Source $effectiveSrc -Destination $destFile
 
             # Проверка целостности копии (размер)
-            $copySize = (Get-Item -LiteralPath $destFile).Length
+            $copyItem = Get-Item -LiteralPath $destFile
+            if ($null -eq $copyItem) { throw "Копирование файла не создано: $destFile" }
+            $copySize = $copyItem.Length
             if ($copySize -ne $item.Length) {
                 Remove-Item -LiteralPath $destFile -Force -ErrorAction SilentlyContinue
                 throw "Проверка целостности: размер копии $copySize != оригинала $($item.Length), бекап бракован."
@@ -725,7 +736,9 @@ function Backup-FileDatabase {
     if (-not (Test-Path -LiteralPath $destFile)) {
         throw "Файл бекапа не создан: $destFile"
     }
-    $size = (Get-Item -LiteralPath $destFile).Length
+    $destFileItem = Get-Item -LiteralPath $destFile
+    if ($null -eq $destFileItem) { throw "Файл бекапа не найден: $destFile" }
+    $size = $destFileItem.Length
     if ($size -eq 0) { throw "Файл бекапа пустой: $destFile" }
 
     return @{ File = $destFile; SizeBytes = $size }
@@ -893,7 +906,9 @@ function Backup-DtDatabase {
         throw "Файл выгрузки не создан: $dtFile"
     }
 
-    $size = (Get-Item -LiteralPath $dtFile).Length
+    $dtFileItem = Get-Item -LiteralPath $dtFile
+    if ($null -eq $dtFileItem) { throw "Файл выгрузки не найден: $dtFile" }
+    $size = $dtFileItem.Length
     if ($size -eq 0) { throw "Файл выгрузки пустой: $dtFile" }
 
     $finalFile = $dtFile
@@ -904,7 +919,8 @@ function Backup-DtDatabase {
         Compress-BackupFile -SourceFile $dtFile -DestFile $zipFile
         Remove-Item -LiteralPath $dtFile -Force
         $finalFile = $zipFile
-        $size = (Get-Item -LiteralPath $finalFile).Length
+        $finalItem = Get-Item -LiteralPath $finalFile
+        if ($null -ne $finalItem) { $size = $finalItem.Length }
     }
 
     return @{ File = $finalFile; SizeBytes = $size }
@@ -1124,8 +1140,9 @@ try {
     Test-DiskSpace -Path $backupRoot | Out-Null
 
     $timestamp = Get-Date -Format 'yyyy-MM-dd_HH-mm-ss'
-    $databases = @(Get-Prop -Object $config -Name 'Databases')
-    if (-not $databases -or $databases.Count -eq 0) {
+    $databasesRaw = Get-Prop -Object $config -Name 'Databases'
+    $databases = if ($null -ne $databasesRaw) { @($databasesRaw) } else { @() }
+    if ($databases.Count -eq 0) {
         throw 'В конфиге не задан ни одной базы (Databases пуст)'
     }
 
@@ -1135,6 +1152,14 @@ try {
         $dbName = Get-Prop -Object $db -Name 'Name'
         $dbType = Get-Prop -Object $db -Name 'Type'
         $dbStart = Get-Date
+        if ([string]::IsNullOrWhiteSpace($dbType)) {
+            Write-Log "ОШИБКА: база без указания Type — пропускаю." 'ERROR'
+            $script:Results += [PSCustomObject]@{
+                Name = "$dbName (без Type)"; Success = $false; SizeBytes = 0
+                Duration = (Get-Date) - $dbStart; Error = 'Не задан Type (SQL, File, DT)'; File = ''
+            }
+            continue
+        }
 
         # Папка для этой базы
         $safeName = ($dbName -replace '[\\/:*?"<>|]', '_')
