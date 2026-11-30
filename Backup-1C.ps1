@@ -826,7 +826,8 @@ function Backup-DtDatabase {
     # Команда выгрузки: ВыгрузитьИнформационнуюБазу(\"путь\"); ЗавершитьРаботуСистемы();
     # В командной строке 1cv8.exe кавычки внутри аргумента /C эскейпляются обратной косой: \"
     $dtPathFor1C = $dtFile -replace '"', '\"'
-    $command = 'ВыгрузитьИнформационнуюБазу("' + $dtPathFor1C + '"); ЗавершитьРаботуСистемы();'
+    # Внутренние кавычки вокруг пути эскейпляются обратной косой: \"
+    $command = 'ВыгрузитьИнформационнуюБазу(\"' + $dtPathFor1C + '\"); ЗавершитьРаботуСистемы();'
 
     # Строка аргументов: 1cv8.exe ENTERPRISE /F "путь базы" /C "команда" /N "user" /P "pass"
     # Важно: передаём Start-Process -ArgumentList как ОДНУЮ СТРИКУ, а не массив —
@@ -834,8 +835,8 @@ function Backup-DtDatabase {
     $oneCArgStr = "ENTERPRISE /F `"$basePath`" /C `"$command`""
     $user = Get-Prop -Object $DbConfig -Name 'User'
     $pass = Get-Prop -Object $DbConfig -Name 'Password'
-    if ($user) { $oneCArgStr += " /N `"$user`"" }
-    if ($pass) { $oneCArgStr += " /P `"$pass`"" }
+    if (-not [string]::IsNullOrWhiteSpace($user)) { $oneCArgStr += " /N `"$user`"" }
+    if (-not [string]::IsNullOrWhiteSpace($pass)) { $oneCArgStr += " /P `"$pass`"" }
 
     Write-Log "1С выгрузка (.dt): $basePath → $dtFile"
     Write-Log "Команда: $oneCPath $oneCArgStr"
