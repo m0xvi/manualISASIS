@@ -219,7 +219,7 @@ function Stop-1CProcessesForBase {
     # Принудительно завершает процессы 1С, связанные с этой базой
     # (по пути в командной строке). Используется перед выгрузкой .dt,
     # чтобы база была свободна, и после — чтобы не оставлять повисшие процессы.
-    $procs = Get-1CProcessesForBase -BasePath $BasePath
+    $procs = @(Get-1CProcessesForBase -BasePath $BasePath)
     if ($procs.Count -eq 0) {
         Write-Log "1С: для $BasePath нет активных сессий."
         return
@@ -241,7 +241,7 @@ function Stop-1CProcessesForBase {
     if ($stopped -gt 0) {
         Start-Sleep -Seconds $WaitSeconds
         # Повторная проверка: не осталось ли процессов
-        $remain = Get-1CProcessesForBase -BasePath $BasePath
+        $remain = @(Get-1CProcessesForBase -BasePath $BasePath)
         if ($remain.Count -gt 0) {
             Write-Log "1С: после завершения остались процессы: $($remain.Id -join ', ') — повторная попытка." 'WARN'
             foreach ($proc in $remain) {
@@ -614,9 +614,9 @@ function Backup-FileDatabase {
 
     # ── 1. Проверка: есть ли запущенные процессы 1С для этой базы ──
     $basePathForCheck = if ($item.PSIsContainer) { $src } else { $item.DirectoryName }
-    $running = Get-1CProcessesForBase -BasePath $basePathForCheck
+    $running = @(Get-1CProcessesForBase -BasePath $basePathForCheck)
     if ($running.Count -gt 0) {
-        Write-Log "Учётка: активны процессы 1С для ${basePathForCheck}: $(running.Id -join ', ')" 'WARN'
+        Write-Log "Учётка: активны процессы 1С для ${basePathForCheck}: $($running.Id -join ', ')" 'WARN'
     }
 
     # ── 2. VSS-снимок: консистентная копия без остановки 1С ──
@@ -815,9 +815,9 @@ function Backup-DtDatabase {
     if ($Stop1CSessions) {
         Stop-1CProcessesForBase -BasePath $basePath
     } else {
-        $running = Get-1CProcessesForBase -BasePath $basePath
+        $running = @(Get-1CProcessesForBase -BasePath $basePath)
         if ($running.Count -gt 0) {
-            Write-Log "ВНИМАНИЕ: активны процессы 1С для ${basePath}: $(running.Id -join ', '). Выгрузка может завершиться ошибкой — 1С не позволяет открыть занятую базу в консольном режиме." 'WARN'
+            Write-Log "ВНИМАНИЕ: активны процессы 1С для ${basePath}: $($running.Id -join ', '). Выгрузка может завершиться ошибкой — 1С не позволяет открыть занятую базу в консольном режиме." 'WARN'
         }
     }
 
