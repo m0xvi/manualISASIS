@@ -476,7 +476,8 @@ function Build-TelegramReport {
         [bool]$IsDryRun = $false
     )
 
-    $successCount = ($Results | Where-Object { $_.Success }).Count
+    $successResults = @($Results | Where-Object { $_.Success })
+    $successCount = $successResults.Count
     $failCount    = $Results.Count - $successCount
     $totalSize    = ($Results | Where-Object { $_.Success } | Measure-Object -Property SizeBytes -Sum).Sum
     if ($null -eq $totalSize) { $totalSize = 0 }
@@ -758,7 +759,7 @@ function Get-1CExePath {
     $found = @()
     foreach ($pattern in $candidates) {
         try {
-            $found += Get-ChildItem -LiteralPath $pattern -ErrorAction SilentlyContinue
+            $found += Get-ChildItem -Path $pattern -ErrorAction SilentlyContinue
         } catch { }
     }
 
@@ -767,7 +768,7 @@ function Get-1CExePath {
         try {
             foreach ($drive in (Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Root -and $_.Used })) {
                 $pattern = Join-Path $drive.Root '1cv8\*\bin\1cv8.exe'
-                $found += Get-ChildItem -LiteralPath $pattern -ErrorAction SilentlyContinue
+                $found += Get-ChildItem -Path $pattern -ErrorAction SilentlyContinue
             }
         } catch { }
     }
@@ -778,7 +779,7 @@ function Get-1CExePath {
             foreach ($drive in (Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Root -and $_.Used })) {
                 foreach ($sub in @('1cv8\*\bin\1cv8.exe', '1C_Base\1cv8\*\bin\1cv8.exe', 'Program Files\1cv8\*\bin\1cv8.exe')) {
                     $pattern = Join-Path $drive.Root $sub
-                    $found += Get-ChildItem -LiteralPath $pattern -ErrorAction SilentlyContinue
+                    $found += Get-ChildItem -Path $pattern -ErrorAction SilentlyContinue
                 }
             }
         } catch { }
