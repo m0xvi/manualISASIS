@@ -822,23 +822,23 @@ function Backup-DtDatabase {
     }
 
     $dtFile = Join-Path $BackupDir "$Timestamp.dt"
-    $dtPathEscaped = $dtFile.Replace('"', '""')
 
-    # Команда выгрузки: ВыгрузитьИнформационнуюБазу("путь"); ЗавершитьРаботуСистемы();
-    $command = "ВыгрузитьИнформационнуюБазу(`"$dtPathEscaped`"); ЗавершитьРаботуСистемы();"
+    # Команда выгрузки: ВыгрузитьИнформационнуюБазу(\"путь\"); ЗавершитьРаботуСистемы();
+    # В командной строке 1cv8.exe кавычки внутри аргумента /C эскейпляются обратной косой: \"
+    $dtPathFor1C = $dtFile -replace '"', '\"'
+    $command = 'ВыгрузитьИнформационнуюБазу("' + $dtPathFor1C + '"); ЗавершитьРаботуСистемы();'
 
-    $oneCArgs = @(
-        'ENTERPRISE',
-        '/F', "`"$basePath`"",
-        '/C', "`"$command`""
-    )
+    # Строка аргументов: 1cv8.exe ENTERPRISE /F "путь базы" /C "команда" /N "user" /P "pass"
+    # Важно: передаём Start-Process -ArgumentList как ОДНУЮ СТРИКУ, а не массив —
+    # иначе PowerShell портит кавычки, и 1cv8.exe не распознаёт /C -> открывает GUI.
+    $oneCArgStr = "ENTERPRISE /F `"$basePath`" /C `"$command`""
     $user = Get-Prop -Object $DbConfig -Name 'User'
     $pass = Get-Prop -Object $DbConfig -Name 'Password'
-    if ($user) { $oneCArgs += @('/N', "`"$user`"") }
-    if ($pass) { $oneCArgs += @('/P', "`"$pass`"") }
+    if ($user) { $oneCArgStr += " /N `"$user`"" }
+    if ($pass) { $oneCArgStr += " /P `"$pass`"" }
 
     Write-Log "1С выгрузка (.dt): $basePath → $dtFile"
-    Write-Log "Команда: $oneCPath $($oneCArgs -join ' ')"
+    Write-Log "Команда: $oneCPath $oneCArgStr"
 
     # Запуск с тайм-аутом: фоновый воркер завершает дочерний процесс выгрузки
     # по истечении DtTimeoutMinutes (default 60), чтобы скрипт не висел.
@@ -850,7 +850,7 @@ function Backup-DtDatabase {
     $dtJob = $null
     $dtStart = Get-Date
     try {
-        $dtProcess = Start-Process -FilePath $oneCPath -ArgumentList $oneCArgs -PassThru -NoNewWindow
+        $dtProcess = Start-Process -FilePath $oneCPath -ArgumentList $oneCArgStr -PassThru -NoNewWindow
         $watchdog = {
             param($proc, $minutes)
             $secs = $minutes * 60
