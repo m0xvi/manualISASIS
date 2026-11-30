@@ -743,10 +743,17 @@ function Get-1CExePath {
     }
 
     # 2) Автоопределение: ищем самый новый 1cv8.exe в обычных путях установки
+    #    плюс нестандартные диски и сканирование всех фиксированных дисков.
     $candidates = @(
         'C:\Program Files\1cv8\*\bin\1cv8.exe',
         'C:\Program Files (x86)\1cv8\*\bin\1cv8.exe',
-        'C:\Program Files\1cv8\*\bin\1cv8c.exe'
+        'C:\Program Files\1cv8\*\bin\1cv8c.exe',
+        'D:\1cv8\*\bin\1cv8.exe',
+        'D:\Program Files\1cv8\*\bin\1cv8.exe',
+        'E:\1cv8\*\bin\1cv8.exe',
+        'E:\Program Files\1cv8\*\bin\1cv8.exe',
+        'E:\1C_Base\1cv8\*\bin\1cv8.exe',
+        'F:\1cv8\*\bin\1cv8.exe'
     )
     $found = @()
     foreach ($pattern in $candidates) {
@@ -754,11 +761,35 @@ function Get-1CExePath {
             $found += Get-ChildItem -LiteralPath $pattern -ErrorAction SilentlyContinue
         } catch { }
     }
+
+    # Дополнительно: сканируем все фиксированные диски на 1cv8.exe в bin
     if ($found.Count -eq 0) {
-        throw "Не найден исполняемый файл 1cv8.exe. Укажите OneCPath в конфиге."
+        try {
+            foreach ($drive in (Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Root -and $_.Used })) {
+                $pattern = Join-Path $drive.Root '1cv8\*\bin\1cv8.exe'
+                $found += Get-ChildItem -LiteralPath $pattern -ErrorAction SilentlyContinue
+            }
+        } catch { }
     }
+
+    # Ещё шанс: ищем в корнах дисков (1C_Base, 1cv8, Program Files)
+    if ($found.Count -eq 0) {
+        try {
+            foreach ($drive in (Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Root -and $_.Used })) {
+                foreach ($sub in @('1cv8\*\bin\1cv8.exe', '1C_Base\1cv8\*\bin\1cv8.exe', 'Program Files\1cv8\*\bin\1cv8.exe')) {
+                    $pattern = Join-Path $drive.Root $sub
+                    $found += Get-ChildItem -LiteralPath $pattern -ErrorAction SilentlyContinue
+                }
+            }
+        } catch { }
+    }
+
+    if ($found.Count -eq 0) {
+        throw "Не найден исполняемый файл 1cv8.exe. Укажите OneCPath в конфиге (например, E:\1C_Base\1cv8\8.3.XXXX\bin\1cv8.exe)."
+    }
+
     # Выбираем по версии — самый новый
-    $best = $found | Sort-Object { $_.DirectoryName -split '\' | Select-Object -Last 1 } -Descending | Select-Object -First 1
+    $best = $found | Sort-Object { $_.DirectoryName -split '\\' | Select-Object -Last 1 } -Descending | Select-Object -First 1
     return $best.FullName
 }
 
@@ -1205,7 +1236,8 @@ try {
     }
 
     $totalDuration = (Get-Date) - $script:StartTime
-    $successCount = ($script:Results | Where-Object { $_.Success }).Count
+    $successResults = @($script:Results | Where-Object { $_.Success })
+    $successCount = $successResults.Count
     Write-Log "═══════════════════════════════════════════════════════════════"
     Write-Log "Итог: $successCount/$($script:Results.Count) успешно, длительность: $(Format-Duration $totalDuration)"
 
