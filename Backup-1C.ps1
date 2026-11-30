@@ -400,6 +400,30 @@ function Send-TelegramMessage {
         Write-Log "Telegram: прокси включено: $proxy" 'INFO'
     }
 
+    # Парсим прокси в WebProxy с явными учётными данными.
+    # Invoke-RestMethod -Proxy "http://user:pass@host:port" НЕ использует
+    # user:pass из строки URL -> 407 Proxy Authentication Required.
+    # Нужно создать WebProxy и задать Credentials.
+    $proxyObj = $null
+    if (-not [string]::IsNullOrWhiteSpace($proxy)) {
+        try {
+            $proxyUri = [Uri]$proxy
+            if ($proxyUri.UserInfo -and $proxyUri.UserInfo.Contains(':')) {
+                $userPart = $proxyUri.UserInfo
+                $user = $userPart.Split(':')[0]
+                $pass = $userPart.Split(':', 2)[1]
+                $cred = New-Object System.Net.NetworkCredential($user, $pass)
+                $proxyObj = New-Object System.Net.WebProxy($proxyUri, $cred)
+                Write-Log "Telegram: прокси WebProxy создан с учётными данными." 'INFO'
+            } else {
+                $proxyObj = New-Object System.Net.WebProxy($proxyUri)
+                Write-Log "Telegram: прокси WebProxy создан (без логина:пароля в URL)." 'INFO'
+            }
+        } catch {
+            Write-Log "Telegram: ошибка создания прокси WebProxy: $($_.Exception.Message)" 'WARN'
+        }
+    }
+
     $bodyObj = @{
         chat_id                  = $chatId
         text                     = $Text
@@ -417,8 +441,8 @@ function Send-TelegramMessage {
     for ($attempt = 1; $attempt -le $MaxRetries; $attempt++) {
         try {
             $proxyArgs = @{}
-            if (-not [string]::IsNullOrWhiteSpace($proxy)) {
-                $proxyArgs['Proxy'] = $proxy
+            if ($proxyObj) {
+                $proxyArgs['Proxy'] = $proxyObj
             }
             $response = Invoke-RestMethod -Uri $url -Method Post -Body $bodyBytes -ContentType 'application/json; charset=utf-8' -TimeoutSec 30 @proxyArgs
             if ($response.ok) {
