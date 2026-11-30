@@ -400,27 +400,31 @@ function Send-TelegramMessage {
         Write-Log "Telegram: прокси включено: $proxy" 'INFO'
     }
 
-    # Парсим прокси в WebProxy с явными учётными данными.
-    # Invoke-RestMethod -Proxy "http://user:pass@host:port" НЕ использует
-    # user:pass из строки URL -> 407 Proxy Authentication Required.
-    # Нужно создать WebProxy и задать Credentials.
-    $proxyObj = $null
+    # Парсим прокси в URI + PSCredential.
+    # Windows PowerShell 5.1: Invoke-RestMethod -Proxy принимает System.Uri,
+    # а не WebProxy. Учётные данные передаются через -ProxyCredential (PSCredential).
+    # "http://user:pass@host:port" в строке -Proxy НЕ работает -> 407.
+    $proxyUriObj = $null
+    $proxyPsCred = $null
     if (-not [string]::IsNullOrWhiteSpace($proxy)) {
         try {
-            $proxyUri = [Uri]$proxy
-            if ($proxyUri.UserInfo -and $proxyUri.UserInfo.Contains(':')) {
-                $userPart = $proxyUri.UserInfo
+            $proxyUriRaw = [Uri]$proxy
+            if ($proxyUriRaw.UserInfo -and $proxyUriRaw.UserInfo.Contains(':')) {
+                $userPart = $proxyUriRaw.UserInfo
                 $user = $userPart.Split(':')[0]
                 $pass = $userPart.Split(':', 2)[1]
-                $cred = New-Object System.Net.NetworkCredential($user, $pass)
-                $proxyObj = New-Object System.Net.WebProxy($proxyUri, $cred)
-                Write-Log "Telegram: прокси WebProxy создан с учётными данными." 'INFO'
+                $securePass = ConvertTo-SecureString $pass -AsPlainText -Force
+                $proxyPsCred = New-Object System.Management.Automation.PSCredential($user, $securePass)
+                # URI без userinfo для -Proxy
+                $proxyUriObj = [Uri]"$($proxyUriRaw.Scheme)://$($proxyUriRaw.Host):$($proxyUriRaw.Port)"
+                Write-Log "Telegram: прокси URI+Credential настроен: $proxyUriObj" 'INFO'
             } else {
-                $proxyObj = New-Object System.Net.WebProxy($proxyUri)
-                Write-Log "Telegram: прокси WebProxy создан (без логина:пароля в URL)." 'INFO'
+                # URI без логина:пароля
+                $proxyUriObj = $proxyUriRaw
+                Write-Log "Telegram: прокси URI настроен (без учётных данных): $proxyUriObj" 'INFO'
             }
         } catch {
-            Write-Log "Telegram: ошибка создания прокси WebProxy: $($_.Exception.Message)" 'WARN'
+            Write-Log "Telegram: ошибка настройки прокси URI: $($_.Exception.Message)" 'WARN'
         }
     }
 
@@ -441,8 +445,11 @@ function Send-TelegramMessage {
     for ($attempt = 1; $attempt -le $MaxRetries; $attempt++) {
         try {
             $proxyArgs = @{}
-            if ($proxyObj) {
-                $proxyArgs['Proxy'] = $proxyObj
+            if ($proxyUriObj) {
+                $proxyArgs['Proxy'] = $proxyUriObj
+                if ($proxyPsCred) {
+                    $proxyArgs['ProxyCredential'] = $proxyPsCred
+                }
             }
             $response = Invoke-RestMethod -Uri $url -Method Post -Body $bodyBytes -ContentType 'application/json; charset=utf-8' -TimeoutSec 30 @proxyArgs
             if ($response.ok) {
