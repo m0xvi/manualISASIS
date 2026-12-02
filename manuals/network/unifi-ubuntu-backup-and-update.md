@@ -74,7 +74,7 @@ systemctl cat unifi | grep -i dbpath
 | 7.5.187 (последняя 7.x) | 17 | ≤ 4.4 | ✅ промежуточный шаг |
 | 8.4.62 / **8.5.6** (последняя 8.x, 09.10.2024) | 17 | ≤ 7.0 | ✅ **оптимум для focal** |
 | 9.0.118 (18.03.2026) | 17 или 21 | ≤ 8.0 | ⚠️ технически можно (`openjdk-21` и `mongodb-org 8.0` в focal есть), но официально Ubiquiti для 9.x+ требует Debian 12 / Ubuntu 22.04+ |
-| 10.1+ (актуальная **10.6.109**, 23.10.2026) | **25** | 3.6–8.0 | ⚠️ можно: `openjdk-25` в focal нет, но есть `temurin-25-jre` из репозитория Glenn R. (`apt.glennr.nl/repo focal temurin/25`). Официально Ubiquiti для legacy Network Server поддерживает Ubuntu 22.04+ — см. раздел 7 |
+| 10.1+ (актуальная **10.6.109**, 23.10.2026) | **25** | 3.6–8.0 | ✅ проверено: `openjdk-25` в focal нет, но ставится `temurin-25-jre` (Adoptium `packages.adoptium.net` для focal либо репозиторий Glenn R.). Официально Ubiquiti для legacy Network Server поддерживает Ubuntu 22.04+ — см. разделы 7.3 и 7.5 |
 
 - **AVX у процессора** — обязателен для официального MongoDB новее 4.4. Проверьте: `grep -o -m1 avx /proc/cpuinfo`. Пусто → либо остаётесь на MongoDB 4.4 (потолок UniFi 8.0.x), либо берёте `mongod`, скомпилированный Glenn R. под CPU без AVX: компоненты `mongod/5.0`…`mongod/8.0` в том же репозитории `apt.glennr.nl/repo focal`, его скрипт предлагает это сам.
 
@@ -540,6 +540,7 @@ sudo journalctl -u unifi -n 50 --no-pager
 | `Something went wrong during running apt-get update!` внутри скрипта Glenn R. (повторяется 3 раза) | `apt update` спотыкается о мёртвый репозиторий UniFi (403/451 из РФ) и репозиторий MongoDB 4.4 с истёкшим ключом; скрипт продолжает работу | Не фатально, если целевые пакеты ставятся из живых репо: проверьте `dpkg -l openjdk-17-jre-headless`. После апгрейда уберите мёртвые списки из `/etc/apt/sources.list.d/` в отдельную папку и сделайте `sudo apt update` |
 | Скрипт «висит» сразу после баннера `Thank you for using my Easy Update Script :-)`, курсор мигает | Молчаливые шаги старта: `systemctl stop unattended-upgrades` ждёт застрявшую службу (часто после прерванных запусков), или DNS-проверка `check_dns` долго таймаутится на заблокированных `ui.com`/`ubnt.com`, или ждётся dpkg-lock от осиротевшего `apt` | Вторая сессия: `pstree -p $(pgrep -f unifi-update.sh \| head -1)`. В первой — `Ctrl+C` (на этом этапе ничего не менялось). Затем: `systemctl kill -s SIGKILL unattended-upgrades`, `systemctl reset-failed`, `systemctl disable unattended-upgrades`; убить осиротевшие `apt`/`dpkg`, при пустых процессах снять lock-файлы и `sudo dpkg --configure -a`; запустить заново. Пауза 3–4 минуты с последующим выводом = это `check_dns`, просто медленно |
 | Скрипт предлагает 10.x, а UniFi потом не стартует | UniFi 10.1+ требует Java 25; `openjdk-25` в Ubuntu 20.04 нет | Поставьте `temurin-25-jre` из `apt.glennr.nl/repo focal temurin/25` (раздел 7.3) либо зафиксируйте версию: `--custom-url https://dl.ui.com/unifi/8.5.6/unifi_sysvinit_all.deb` |
+| `sha256sum: <файл>: No such file or directory` после `curl -fL -o ~/…` | В контрольной строке имя без пути, а `sha256sum -c` ищет файл в текущем каталоге; под `sudo su` `~` = `/root` | Полный путь в обеих командах; перепроверить скачанный файл: `sha256sum /root/unifi_10.6.109.deb` (раздел 7.5) |
 | `curl -sI https://dl.ui.com/...` → `HTTP/2 451` | Гео-блок «Unavailable For Legal Reasons» на стороне провайдера | Путь через `dl.ui.com` закрыт: архив Glenn R. через `--custom-url` (раздел 3, Способ 3, п. 3) или `file://` (п. 5) |
 | Скачивание `.deb` внутри скрипта → `403` на `fw-download.ubnt.com` | Скрипт дошёл до третьего источника из четырёх; первые два — `dl.ui.com` | Проверьте `curl -sI https://dl.ui.com/unifi/8.5.6/unifi_sysvinit_all.deb`; если `403`/`451` — ссылка из архива `api.glennr.nl` (раздел 3, Способ 3) |
 | MongoDB 7.0/8.0 не устанавливается или падает при старте | CPU без AVX (или виртуалка без проброса AVX) | `grep -o -m1 avx /proc/cpuinfo`; пусто → оставайтесь на MongoDB 4.4 и UniFi ≤ 8.0.x |
@@ -570,7 +571,7 @@ sudo journalctl -u unifi -n 50 --no-pager
 | Актуальная версия standalone-приложения | **10.6.109** (23.10.2026). Проверка: `curl -s https://api.glennr.nl/api/network-latest?version=latest` |
 | Последний релиз отдельного Network Application | **10.6** (анонс Ubiquiti от 18.09.2026). Network 11+ выходит только для **UniFi OS Server** (нужен UniFi OS Server 6.0) и для консолей; 10.6 — также последняя ветка, которая управляет legacy USG |
 | Требования `.deb` 10.6.109 (control-файл пакета) | **Java 25**, **MongoDB ≥ 3.6.0 и < 8.1.0** |
-| Java 25 на Ubuntu 20.04 | `openjdk-25` в архиве Ubuntu для focal нет, но есть **Temurin 25 у Glenn R.**: репозиторий `apt.glennr.nl/repo focal temurin/25`, пакет `temurin-25-jre 25.0.5.0.0+8-1` (amd64/arm64, собран под glibc 2.31 — как раз focal). Easy Update Script подключает этот репозиторий сам, когда нужной Java нет в дистрибутиве |
+| Java 25 на Ubuntu 20.04 | `openjdk-25` в архиве Ubuntu для focal нет, но **`temurin-25-jre` есть**: официальный репозиторий Adoptium `packages.adoptium.net/artifactory/deb focal/main` (проверено — ставится `25.0.5.1.0+2-0`) и, как запасной вариант, репозиторий Glenn R. `apt.glennr.nl/repo focal temurin/25` (`25.0.5.0.0+8-1`, сборка под glibc 2.31 — как раз focal). Easy Update Script подключает репозиторий Glenn R. сам, когда нужной Java нет в дистрибутиве |
 | Ваша MongoDB 3.6.8 | Проходит: минимум для UniFi 7.5+ — 3.6, максимум для 10.x — 8.0. Обновлять не обязательно (3.6 давно EOL; для 5.0+ нужен AVX или скомпилированный Glenn R. `mongod`) |
 | Безопасность | Бюллетени Ubiquiti **066** (02.07.2026) и **067** (26.08.2026): Network Application **≤ 10.3.58** и **≤ 10.4.57** уязвимы — path traversal в self-hosted-инстансах (CVE-2026-54405, 8.7), Improper Access Control (CVE-2026-55114, 8.8; CVE-2026-55118, 8.3; CVE-2026-55113), Incorrect Authorization (CVE-2026-56842, 7.5). Исправлено в 10.4.57 и 10.5.67, то есть **8.5.6 под оба бюллетеня попадает** |
 | Точки доступа | Ограничений нет: минимум для UAP/USW — 4.0.9, для U6 — 5.29.0. Ваши `U7LR`/`U7LT` на 6.8.2 и `BZ2`/`BZ2LR` на 4.3.28 подходят |
@@ -588,19 +589,30 @@ sudo journalctl -u unifi -n 50 --no-pager
 
 1. Свежий бэкап — раздел 2 (минимум `.unf` через Web UI, лучше плюс `mongodump`). Прыжок 8.5.6 → 10.6.109 большой, без бэкапа дальше не идём.
 
-2. Java 25 из репозитория Glenn R.:
+2. Java 25. Сначала посмотрите, нет ли её уже в подключённых репозиториях: **официальный репозиторий Adoptium отдаёт `temurin-25-jre` и для focal** (`https://packages.adoptium.net/artifactory/deb focal/main`), так что репозиторий Glenn R. может не понадобиться:
+
+```
+apt-cache policy temurin-25-jre
+```
+
+Если `Candidate:` не `N/A` — достаточно:
 
 ```
 sudo apt update
+sudo apt install -y temurin-25-jre
+```
+
+Если пакета нет (репозиторий Adoptium не подключён или недоступен), добавьте репозиторий Glenn R.:
+
+```
 sudo mkdir -p /etc/apt/keyrings
 curl -fsSL https://get.glennr.nl/apt/keys/glennr-apt-public-ed25519.asc | sudo gpg --dearmor --yes -o /etc/apt/keyrings/glennr-apt-public-ed25519.gpg
 echo "deb [ arch=amd64 signed-by=/etc/apt/keyrings/glennr-apt-public-ed25519.gpg ] https://apt.glennr.nl/repo focal temurin/25" | sudo tee /etc/apt/sources.list.d/glennr-temurin-25.list
 sudo apt update
 sudo apt install -y temurin-25-jre
-java -version
 ```
 
-Ожидаемый вывод — `openjdk version "25.0.5"`. Если `apt update` снова ругается на `ru.archive.ubuntu.com` или IPv6 — сначала раздел 6, строки про DNS-синкхол и `Acquire::ForceIPv4`.
+`java -version` на этом шаге может по-прежнему печатать `17.0.15` — это нормально: альтернативу переключит postinst пакета UniFi (`Attempting to set Java home to supported version - 25`). Если `apt update` ругается на `ru.archive.ubuntu.com` или IPv6 — сначала раздел 6, строки про DNS-синкхол и `Acquire::ForceIPv4`.
 
 3. Обновление приложения. Вариант 1 — скрипт Glenn R. (сам разберётся с Java и MongoDB, предложит бэкап):
 
@@ -608,13 +620,13 @@ java -version
 curl -sO https://get.glennr.nl/unifi/update/unifi-update.sh && bash unifi-update.sh
 ```
 
-Вариант 2 — `.deb` из зеркала этого репозитория (нужен, если `dl.ui.com` и `fw-download.ubnt.com` снова отдадут `451`/`403`):
+Вариант 2 — `.deb` из зеркала этого репозитория (нужен, если `dl.ui.com` и `fw-download.ubnt.com` снова отдадут `451`/`403`). **Контрольную сумму проверяйте до установки и по полному пути** — под `sudo su` файл уходит в `/root`, а `sha256sum -c` ищет имя из контрольной строки в текущем каталоге:
 
 ```
-curl -fL -o ~/unifi_10.6.109.deb https://github.com/m0xvi/manualISASIS/releases/download/unifi-10.6.109/unifi_10.6.109.deb
-echo "bbbd514b786c27bfc13c2e075e0ecd3b279dab12aa80077b4b351c3501662bf2  unifi_10.6.109.deb" | sha256sum -c -
+curl -fL -o /root/unifi_10.6.109.deb https://github.com/m0xvi/manualISASIS/releases/download/unifi-10.6.109/unifi_10.6.109.deb
+echo "bbbd514b786c27bfc13c2e075e0ecd3b279dab12aa80077b4b351c3501662bf2  /root/unifi_10.6.109.deb" | sha256sum -c -
 sudo systemctl stop unifi
-sudo dpkg -i ~/unifi_10.6.109.deb
+sudo dpkg -i /root/unifi_10.6.109.deb
 sudo apt -f install -y
 sudo systemctl start unifi
 ```
@@ -623,17 +635,32 @@ sudo systemctl start unifi
 
 ```
 dpkg -l unifi | tail -1
+java -version
 systemctl is-active unifi
 journalctl -u unifi -n 50 --no-pager
 ps aux | grep mongod | grep -o -- '--dbpath [^ ]*'
+grep -iE "error|exception|mongo" /usr/lib/unifi/logs/server.log | tail -30
 ```
 
 и вход в `https://<IP-контроллера>:8443`: версия 10.6.109, все точки на месте, статус Connected. Первый запуск после большого прыжка идёт дольше обычного (миграция данных) — не перезагружайте сервис в первые минуты.
 
-5. Откат, если приложение не поднялось:
+5. Закрепите результат:
+
+```
+sudo apt-mark hold unifi
+rm -f /root/unifi_10.6.109.deb
+df -h /
+```
+
+`apt-mark hold` страхует от неожиданной замены пакета при будущих `apt upgrade`; 10.6 — последняя standalone-ветка, выше неё для этой схемы установки всё равно ничего нет. Баннер «Upgrade to UniFi OS Server» в интерфейсе — информационный, закрывать его не нужно. Автообновление прошивок держите выключенным (`Settings → System → Updates`), а прошивки качайте из зеркала (раздел 4.1) — `fw-download.ubnt.com` из РФ по-прежнему `403`.
+
+6. Сразу после проверки сделайте **новый `.unf`-бэкап** (раздел 2) — это точка отсчёта для 10.6.109; предобновленческий бэкап не удаляйте минимум месяц.
+
+7. Откат, если приложение не поднялось:
 
 ```
 sudo systemctl stop unifi
+sudo apt-mark unhold unifi
 sudo apt install -y --allow-downgrades unifi=8.5.6-27036-1
 sudo systemctl start unifi
 ```
@@ -652,6 +679,29 @@ sudo systemctl start unifi
 | Ограничения | Docker/Docker Compose не поддерживаются; управлять Cloud Gateways (UDM/UCG) нельзя — для шлюза нужен UXG |
 
 Порядок переезда: ставим UniFi OS Server на новую машину → восстанавливаем `.unf` → **отдаём новой машине прежний IP** после выключения старой, чтобы точкам не пришлось менять inform-адрес → проверяем весь парк (29 точек: `Connected`, версии прошивок, клиенты) → старую машину держим выключенной неделю как откат. Порты UniFi OS Server отличаются от legacy-набора: перед включением сверьтесь с официальной таблицей required ports и убедитесь, что на новой машине они свободны.
+
+### 7.5 Проверено на практике (декабрь 2026)
+
+Маршрут A выполнен на сервере с Ubuntu 20.04.3: `unifi 8.5.6-27036-1` → **`10.6.109-36013-1`**, сервис `active`, **MongoDB осталась 3.6.8** (её не трогали), Java переключилась на Temurin 25 (`25.0.5.1.0+2-0` из репозитория Adoptium) автоматически — силами postinst. Вывод `dpkg -i` при этом выглядит так, и это норма:
+
+```
+Previous setting (UniFi 8.5.6) is found.
+Unpacking unifi (10.6.109-36013-1) over (8.5.6-27036-1) ...
+<13>unifi: Attempting to set Java home to supported version - 25
+update-alternatives: using /usr/lib/jvm/temurin-25-jre-amd64/bin/java to provide /usr/bin/java (java) in manual mode
+<13>unifi: Try to create postgres user 'unifi_network_admin' to be sure that it exists
+```
+
+Строка про `postgres` — подготовка пакета к будущей миграции хранилища; если PostgreSQL на сервере не установлен, сообщение ни на что не влияет. Убедиться: `dpkg -l | grep -i postgres`.
+
+Грабли, которые всплыли по ходу реального апгрейда:
+
+| Что случилось | Причина | Как правильно |
+|---|---|---|
+| `sha256sum: unifi_10.6.109.deb: No such file or directory`, хотя `curl` скачал 140M и `dpkg -i` отработал | Под `sudo su` `~` — это `/root`, а контрольная строка содержала имя без пути: `sha256sum -c` ищет его в текущем каталоге. Файл при этом **остался непроверенным** | Полный путь и в `curl -o`, и в контрольной строке (раздел 7.3, шаг 3); после установки проверить задним числом: `sha256sum /root/unifi_10.6.109.deb` |
+| `java -version` сразу после `apt install temurin-25-jre` печатает `17.0.15` | `update-alternatives` держит Java 17 приоритетной, переключает её postinst пакета UniFi | Не чинить вручную; проверять `java -version` уже после `dpkg -i` — должно быть `25.0.5` |
+| `apt install temurin-25-jre` тянет пакет с `packages.adoptium.net`, хотя подключали репозиторий Glenn R. | Оба репозитория содержат `temurin-25-jre`, apt берёт версию выше | Норма; репозиторий Glenn R. нужен только там, где Adoptium недоступен |
+| В логе `unifi` после старта много строк `RollingFileAppender[remote_log] ... layout as a sub-component` | Предупреждения logback про логи устройств, на работу не влияют | Игнорировать; смотреть на `systemctl is-active unifi` и на `server.log` |
 
 ---
 
