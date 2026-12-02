@@ -78,6 +78,7 @@ $script:LogFile = $null
 $script:LogDir  = $null
 $script:StartTime = Get-Date
 [object[]]$script:Results = @()
+$script:Owned1CPids = @{}
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Логирование и утилиты
@@ -403,9 +404,9 @@ function Test-CommandLineMatchesBase {
     if ([string]::IsNullOrWhiteSpace($CommandLine)) { return $false }
     $norm = Normalize-InfobaseFolderPath -RawPath $BasePath
     $escaped = [regex]::Escape($norm)
-    # Строгая проверка границы пути: D:\1C\UT совпадает с /F"D:\1C\UT", /F "D:\1C\UT\", /FD:\1C\UT,
-    # но НЕ совпадает с D:\1C\UT_Test или D:\1C\UT2.
-    $pattern = '(?i)(?:/F\s*"?|[""''\s])' + $escaped + '[\\/]*(?=[""''\s]|$)'
+    # Строгая проверка границы пути: поддерживает /F"...", /F "...", File="...", File=""..."" (/IBConnectionString),
+    # но НЕ совпадает с соседними папками вида D:\1C\UT_Test или D:\1C\UT2.
+    $pattern = '(?i)(?:/F\s*"*|\bFile\s*=\s*"*|[""''\s])' + $escaped + '[\\/]*(?=[""'';\s]|$)'
     return ($CommandLine -match $pattern)
 }
 
@@ -420,6 +421,252 @@ function Format-PidList {
     return ($pids -join ', ')
 }
 
+function Test-DatabaseFilesLocked {
+    param([Parameter(Mandatory = $true)][string]$BasePath)
+    foreach ($fileName in @('1Cv8.1CD', '1Cv8.1CL')) {
+        $f = Join-Path $BasePath $fileName
+        if ((Test-Path -LiteralPath $f -PathType Leaf) -and (Test-FileLocked -Path $f)) {
+            return $true
+        }
+    }
+    return $false
+}
+
+function Wait-DatabaseFilesUnlocked {
+    param(
+        [Parameter(Mandatory = $true)][string]$BasePath,
+        [int]$TimeoutSeconds = 10
+    )
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    while ((Get-Date) -lt $deadline) {
+        if (-not (Test-DatabaseFilesLocked -BasePath $BasePath)) {
+            return $true
+        }
+        Start-Sleep -Milliseconds 300
+    }
+    return (-not (Test-DatabaseFilesLocked -BasePath $BasePath))
+}
+
+function Get-FileLockingPids {
+    param([Parameter(Mandatory = $true)][string[]]$Paths)
+    [int[]]$empty = @()
+    [string[]]$existing = @($Paths | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) })
+    if ($existing.Count -eq 0) { return $empty }
+
+    try {
+        if (-not ('ManualISASIS.LockFinder' -as [type])) {
+            Add-Type -TypeDefinition @"
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.ComTypes;
+
+namespace ManualISASIS {
+    public static class LockFinder {
+        [StructLayout(LayoutKind.Sequential)]
+        struct RM_UNIQUE_PROCESS {
+            public int dwProcessId;
+            public FILETIME ProcessStartTime;
+        }
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct RM_PROCESS_INFO {
+            public RM_UNIQUE_PROCESS Process;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)] public string strAppName;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)] public string strServiceShortName;
+            public int ApplicationType;
+            public uint AppStatus;
+            public uint TSSessionId;
+            [MarshalAs(UnmanagedType.Bool)] public bool bRestartable;
+        }
+        [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)]
+        static extern int RmStartSession(out uint pSessionHandle, int dwSessionFlags, string strSessionKey);
+        [DllImport("rstrtmgr.dll")]
+        static extern int RmEndSession(uint pSessionHandle);
+        [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)]
+        static extern int RmRegisterResources(uint pSessionHandle, uint nFiles, string[] rgsFilenames, uint nApplications, IntPtr rgApplications, uint nServices, string[] rgsServiceNames);
+        [DllImport("rstrtmgr.dll")]
+        static extern int RmGetList(uint dwSessionHandle, out uint pnProcInfoNeeded, ref uint pnProcInfo, [In, Out] RM_PROCESS_INFO[] rgAffectedApps, ref uint lpdwRebootReasons);
+
+        public static int[] GetLockingPids(string[] paths) {
+            var pids = new List<int>();
+            uint handle;
+            if (RmStartSession(out handle, 0, Guid.NewGuid().ToString()) != 0) return pids.ToArray();
+            try {
+                if (RmRegisterResources(handle, (uint)paths.Length, paths, 0, IntPtr.Zero, 0, null) != 0) return pids.ToArray();
+                uint needed = 0, count = 0, reasons = 0;
+                int res = RmGetList(handle, out needed, ref count, null, ref reasons);
+                if (res == 234 && needed > 0) {
+                    count = needed + 4;
+                    var infos = new RM_PROCESS_INFO[count];
+                    if (RmGetList(handle, out needed, ref count, infos, ref reasons) == 0) {
+                        for (int i = 0; i < count; i++) pids.Add(infos[i].Process.dwProcessId);
+                    }
+                }
+            } finally {
+                RmEndSession(handle);
+            }
+            return pids.ToArray();
+        }
+    }
+}
+"@ -ErrorAction Stop
+        }
+        [int[]]$foundPids = @([ManualISASIS.LockFinder]::GetLockingPids($existing))
+        return $foundPids
+    } catch {
+        return $empty
+    }
+}
+
+function Invoke-ForceKillProcess {
+    param(
+        [Parameter(Mandatory = $true)][int]$ProcessId,
+        [string]$ProcessName = '1C'
+    )
+    if ($ProcessId -eq $PID -or $script:Owned1CPids.ContainsKey($ProcessId)) {
+        return $true
+    }
+
+    $stopErr = ''
+    try {
+        Stop-Process -Id $ProcessId -Force -ErrorAction Stop
+    } catch {
+        $stopErr = $_.Exception.Message
+    }
+
+    Start-Sleep -Milliseconds 150
+    if (-not (Get-Process -Id $ProcessId -ErrorAction SilentlyContinue)) {
+        return $true
+    }
+
+    # Резервный принудительный сброс дерева процессов через системный taskkill (для зависших диалогов в чужих RDP-сессиях)
+    $taskkillExe = Join-Path $env:SystemRoot 'System32\taskkill.exe'
+    if (Test-Path -LiteralPath $taskkillExe -PathType Leaf) {
+        try {
+            $global:LASTEXITCODE = 0
+            $tkOut = & $taskkillExe /F /T /PID $ProcessId 2>&1
+            Start-Sleep -Milliseconds 250
+            if (-not (Get-Process -Id $ProcessId -ErrorAction SilentlyContinue)) {
+                return $true
+            }
+            if ($tkOut) {
+                $stopErr = ($tkOut | Out-String).Trim()
+            }
+        } catch {
+            $stopErr = $_.Exception.Message
+        }
+    }
+
+    $adminHint = if (-not (Test-IsAdmin)) {
+        ' Запустите PowerShell «От имени администратора» или через Планировщик заданий (SYSTEM) — без повышения прав UAC Windows запрещает закрывать процессы других RDP-пользователей.'
+    } else { '' }
+    Write-Log "Не удалось принудительно закрыть процесс $ProcessName (PID $ProcessId): $stopErr.$adminHint" 'ERROR'
+    return $false
+}
+
+function Stop-All1CClientProcesses {
+    param(
+        [string]$Stage = 'Очистка сессий 1С',
+        [switch]$QuietWhenEmpty
+    )
+
+    # Закрываем все клиентские и стартовые процессы 1С во всех RDP-сессиях (не затрагивая серверные службы ragent/rmngr/rphost)
+    [string[]]$targetNames = @('1cv8', '1cv8c', '1cv8s', '1cestart', 'dbeng8')
+    [object[]]$rawProcs = @(Get-Process -Name $targetNames -ErrorAction SilentlyContinue)
+    [object[]]$targets = @(
+        $rawProcs | Where-Object {
+            $null -ne $_ -and $_.Id -ne $PID -and (-not $script:Owned1CPids.ContainsKey([int]$_.Id))
+        }
+    )
+
+    if ($targets.Count -eq 0) {
+        if (-not $QuietWhenEmpty) {
+            Write-Log "[$Stage] Зависших клиентских процессов 1С на сервере не обнаружено."
+        }
+        return
+    }
+
+    [string[]]$descList = @()
+    foreach ($t in $targets) {
+        $sess = '?'
+        try { $sess = "$($t.SessionId)" } catch { }
+        $descList += ("{0} (PID {1}, сессия {2})" -f $t.ProcessName, $t.Id, $sess)
+    }
+    Write-Log ("[{0}] Найдено открытых процессов 1С ({1} шт.) — принудительное закрытие: {2}" -f $Stage, $targets.Count, ($descList -join ', ')) 'WARN'
+
+    $killedCount = 0
+    foreach ($t in $targets) {
+        if (Invoke-ForceKillProcess -ProcessId ([int]$t.Id) -ProcessName ([string]$t.ProcessName)) {
+            $killedCount++
+        }
+    }
+
+    # Ждём освобождения ядерных файловых дескрипторов после завершения процессов
+    $waitUntil = (Get-Date).AddSeconds(5)
+    while ((Get-Date) -lt $waitUntil) {
+        [object[]]$left = @(
+            Get-Process -Name $targetNames -ErrorAction SilentlyContinue |
+            Where-Object { $null -ne $_ -and $_.Id -ne $PID -and (-not $script:Owned1CPids.ContainsKey([int]$_.Id)) }
+        )
+        if ($left.Count -eq 0) { break }
+        Start-Sleep -Milliseconds 250
+    }
+    Start-Sleep -Milliseconds 500
+
+    if ($killedCount -eq $targets.Count) {
+        Write-Log "[$Stage] Все клиентские процессы 1С принудительно закрыты ($killedCount шт.)." 'OK'
+    } else {
+        Write-Log "[$Stage] Закрыто $killedCount из $($targets.Count) процессов 1С." 'WARN'
+    }
+}
+
+function Close-SmbLocksForBase {
+    param([Parameter(Mandatory = $true)][string]$BasePath)
+    if (-not (Test-IsAdmin)) { return }
+    if (-not (Get-Command Get-SmbOpenFile -ErrorAction SilentlyContinue)) { return }
+    try {
+        $prefix = (Normalize-InfobaseFolderPath -RawPath $BasePath) + '\'
+        [object[]]$smbFiles = @(
+            Get-SmbOpenFile -ErrorAction SilentlyContinue |
+            Where-Object { $_.Path -and $_.Path.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase) }
+        )
+        if ($smbFiles.Count -eq 0) { return }
+        Write-Log "Найдены сетевые SMB-блокировки файлов базы '$BasePath' ($($smbFiles.Count) шт.) — принудительно закрываю." 'WARN'
+        foreach ($sf in $smbFiles) {
+            try {
+                Close-SmbOpenFile -FileId $sf.FileId -Force -ErrorAction SilentlyContinue
+            } catch { }
+        }
+        Start-Sleep -Milliseconds 500
+    } catch { }
+}
+
+function Stop-LockingProcessesForBase {
+    param(
+        [Parameter(Mandatory = $true)][string]$BasePath,
+        [bool]$Kill1CLockers = $true
+    )
+    [string[]]$checkFiles = @(
+        (Join-Path $BasePath '1Cv8.1CD'),
+        (Join-Path $BasePath '1Cv8.1CL')
+    )
+    [int[]]$lockPids = @(Get-FileLockingPids -Paths $checkFiles)
+    if ($lockPids.Count -eq 0) { return }
+
+    foreach ($lpid in $lockPids) {
+        if ($lpid -eq $PID -or $script:Owned1CPids.ContainsKey($lpid)) { continue }
+        $pObj = Get-Process -Id $lpid -ErrorAction SilentlyContinue
+        if (-not $pObj) { continue }
+        $pName = [string]$pObj.ProcessName
+        if ($Kill1CLockers -and ($pName -match '^(?i)(1cv8|1cv8c|1cv8s|1cestart|dbeng8)')) {
+            Write-Log "Файл базы '$BasePath' удерживается процессом $pName (PID $lpid) — принудительно завершаю." 'WARN'
+            [void](Invoke-ForceKillProcess -ProcessId $lpid -ProcessName $pName)
+        } else {
+            Write-Log "ВНИМАНИЕ: файл базы '$BasePath' удерживается сторонним процессом: $pName (PID $lpid)." 'WARN'
+        }
+    }
+}
+
 function Get-1CProcessesForBase {
     param(
         [Parameter(Mandatory = $true)][string]$BasePath,
@@ -429,7 +676,7 @@ function Get-1CProcessesForBase {
     try {
         [object[]]$procs = @(Get-CimInstance Win32_Process -Filter "Name='1cv8.exe' OR Name='1cv8c.exe' OR Name='1cv8s.exe'" -ErrorAction Stop)
         foreach ($proc in $procs) {
-            if ($proc.ProcessId -eq $PID) { continue }
+            if ($proc.ProcessId -eq $PID -or $script:Owned1CPids.ContainsKey([int]$proc.ProcessId)) { continue }
             $cmd = $proc.CommandLine
             if (-not (Test-CommandLineMatchesBase -CommandLine $cmd -BasePath $BasePath)) { continue }
             if ($DumpOnly -and ($cmd -notmatch '(?i)/DumpIB')) { continue }
@@ -451,72 +698,29 @@ function Stop-StaleDumpProcesses {
     if ($stale.Count -eq 0) { return }
     Write-Log "Найдены зависшие процессы прошлых выгрузок /DumpIB для '$BasePath' (PID: $(Format-PidList $stale)) — завершаю." 'WARN'
     foreach ($p in $stale) {
-        try {
-            Stop-Process -Id $p.Id -Force -ErrorAction Stop
-            Write-Log "Зависший процесс выгрузки PID $($p.Id) завершён." 'WARN'
-        } catch {
-            Write-Log "Не удалось завершить PID $($p.Id): $($_.Exception.Message)" 'WARN'
-        }
+        [void](Invoke-ForceKillProcess -ProcessId ([int]$p.Id) -ProcessName ([string]$p.Name))
     }
-    Start-Sleep -Seconds 3
+    Start-Sleep -Seconds 2
 }
 
 function Stop-1CProcessesForBase {
     param(
         [Parameter(Mandatory = $true)][string]$BasePath,
-        [int]$GracefulWaitSeconds = 10,
-        [int]$ForceWaitSeconds = 5
+        [int]$ForceWaitSeconds = 3
     )
 
     [object[]]$procs = @(Get-1CProcessesForBase -BasePath $BasePath)
     if ($procs.Count -eq 0) {
-        Write-Log "Активных локальных сессий 1С для '$BasePath' не обнаружено."
+        Write-Log "Активных локальных сессий 1С по командной строке для '$BasePath' не обнаружено."
         return
     }
 
-    Write-Log "Найдено активных сессий 1С для '$BasePath': $($procs.Count) (PID: $(Format-PidList $procs)). Пробую штатное закрытие окна..." 'WARN'
-
-    # Шаг 1: мягкое закрытие главного окна, чтобы 1С корректно сбросила кэш файловой базы
-    $sentClose = $false
+    Write-Log "Принудительное закрытие сессий 1С для '$BasePath': $($procs.Count) (PID: $(Format-PidList $procs))..." 'WARN'
     foreach ($proc in $procs) {
-        try {
-            $psObj = Get-Process -Id $proc.Id -ErrorAction SilentlyContinue
-            if ($psObj -and $psObj.MainWindowHandle -ne [IntPtr]::Zero) {
-                if ($psObj.CloseMainWindow()) {
-                    $sentClose = $true
-                }
-            }
-        } catch { }
+        [void](Invoke-ForceKillProcess -ProcessId ([int]$proc.Id) -ProcessName ([string]$proc.Name))
     }
-
-    if ($sentClose -and $GracefulWaitSeconds -gt 0) {
-        $deadline = (Get-Date).AddSeconds($GracefulWaitSeconds)
-        while ((Get-Date) -lt $deadline) {
-            Start-Sleep -Seconds 1
-            [object[]]$stillAlive = @(Get-1CProcessesForBase -BasePath $BasePath)
-            if ($stillAlive.Count -eq 0) {
-                Write-Log "Все сессии 1С для '$BasePath' штатно завершились."
-                Start-Sleep -Seconds 2
-                return
-            }
-        }
-    }
-
-    # Шаг 2: принудительное завершение оставшихся процессов (диалог подтверждения выхода, фоновый процесс и т.п.)
-    [object[]]$remain = @(Get-1CProcessesForBase -BasePath $BasePath)
-    if ($remain.Count -gt 0) {
-        Write-Log "Принудительное завершение оставшихся сессий 1С для '$BasePath' (PID: $(Format-PidList $remain))..." 'WARN'
-        foreach ($proc in $remain) {
-            try {
-                Stop-Process -Id $proc.Id -Force -ErrorAction Stop
-                Write-Log "Процесс 1С PID $($proc.Id) ($($proc.Name)) принудительно завершён." 'WARN'
-            } catch {
-                Write-Log "Не удалось завершить процесс PID $($proc.Id): $($_.Exception.Message)" 'WARN'
-            }
-        }
-        if ($ForceWaitSeconds -gt 0) {
-            Start-Sleep -Seconds $ForceWaitSeconds
-        }
+    if ($ForceWaitSeconds -gt 0) {
+        Start-Sleep -Seconds $ForceWaitSeconds
     }
 }
 
@@ -570,6 +774,7 @@ function Backup-DtDatabase {
         [Parameter(Mandatory = $true)][string]$Timestamp,
         [AllowNull()][string]$GlobalOneCPath = $null,
         [bool]$Stop1CSessions = $true,
+        [bool]$ForceKillAll1C = $true,
         [long]$MinFreeBytes = 1GB
     )
 
@@ -605,22 +810,29 @@ function Backup-DtDatabase {
     # Проверка свободного места до запуска выгрузки
     Test-DiskSpace -Path $BackupDir -MinFreeBytes $MinFreeBytes -WarnBelowBytes $estimatedSourceBytes
 
-    # Уборка зависших процессов /DumpIB от прошлых прерванных запусков и (опционально) сессий пользователей
+    # Принудительное закрытие сеансов 1С и снятие блокировок перед выгрузкой
     if (-not $isServerBase) {
-        Stop-StaleDumpProcesses -BasePath $basePath
-
         if ($Stop1CSessions) {
-            Stop-1CProcessesForBase -BasePath $basePath
+            if ($ForceKillAll1C) {
+                Stop-All1CClientProcesses -Stage "Перед выгрузкой '$SafeDbName'" -QuietWhenEmpty
+            } else {
+                Stop-StaleDumpProcesses -BasePath $basePath
+                Stop-1CProcessesForBase -BasePath $basePath
+            }
+            Close-SmbLocksForBase -BasePath $basePath
+            Stop-LockingProcessesForBase -BasePath $basePath -Kill1CLockers $true
+            [void](Wait-DatabaseFilesUnlocked -BasePath $basePath -TimeoutSeconds 10)
         } else {
+            Stop-StaleDumpProcesses -BasePath $basePath
             [object[]]$running = @(Get-1CProcessesForBase -BasePath $basePath)
             if ($running.Count -gt 0) {
                 Write-Log "ВНИМАНИЕ: база открыта в процессах 1С (PID: $(Format-PidList $running)), а Stop1CSessions=false. Конфигуратор требует монопольного доступа." 'WARN'
             }
         }
 
-        $cdFileCheck = Join-Path $basePath '1Cv8.1CD'
-        if (Test-FileLocked -Path $cdFileCheck) {
-            Write-Log "ВНИМАНИЕ: файл '$cdFileCheck' всё ещё удерживается процессом (веб-публикация, фоновая служба, антивирус или сеанс /IBName). Пробую пакетную выгрузку; при блокировке точная причина будет в журнале /Out." 'WARN'
+        if (Test-DatabaseFilesLocked -BasePath $basePath) {
+            Stop-LockingProcessesForBase -BasePath $basePath -Kill1CLockers $false
+            Write-Log "ВНИМАНИЕ: файлы базы '$basePath' всё ещё удерживаются процессом (проверьте права Администратора, веб-публикацию IIS/Apache или сетевую шару). Пробую пакетную выгрузку..." 'WARN'
         }
     }
 
@@ -684,55 +896,91 @@ function Backup-DtDatabase {
     Write-Log "Выгрузка .dt: $(if ($isServerBase) { $serverPath } else { $basePath }) → $dtFile"
     Write-Log "Команда: `"$oneCPath`" $maskedArgStr"
 
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName               = $oneCPath
-    $psi.Arguments              = $oneCArgStr
-    $psi.WorkingDirectory       = $BackupDir
-    $psi.UseShellExecute        = $false
-    $psi.CreateNoWindow         = $true
-    $psi.WindowStyle            = [System.Diagnostics.ProcessWindowStyle]::Hidden
-    $psi.RedirectStandardOutput = $false
-    $psi.RedirectStandardError  = $false
+    $maxDumpAttempts = if ($Stop1CSessions -and -not $isServerBase) { 3 } else { 1 }
+    $oneCLogText = ''
+    $oneCSummary = ''
+    $exitCode    = 1
 
-    $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    $dtProcess = [System.Diagnostics.Process]::Start($psi)
-    if ($null -eq $dtProcess) {
-        throw "Не удалось запустить процесс 1cv8.exe: $oneCPath"
-    }
-    Write-Log "Конфигуратор запущен в пакетном режиме (PID $($dtProcess.Id), лимит $dtTimeout мин)."
-
-    $exited = $false
-    try {
-        $exited = $dtProcess.WaitForExit($dtTimeoutMs)
-        if (-not $exited) {
-            try { $dtProcess.Kill() } catch { }
-            try { [void]$dtProcess.WaitForExit(5000) } catch { }
-            $sw.Stop()
-            $timeoutLog = Format-1COutSummary -LogText (Read-1COutLog -LogPath $oneCOutLog)
+    for ($attempt = 1; $attempt -le $maxDumpAttempts; $attempt++) {
+        if ($attempt -gt 1) {
             if (Test-Path -LiteralPath $dtFile) {
                 Remove-Item -LiteralPath $dtFile -Force -ErrorAction SilentlyContinue
             }
-            $extra = if ($timeoutLog) { " Журнал 1С: $timeoutLog" } else { '' }
-            throw "Превышен таймаут выгрузки ($dtTimeout мин), процесс PID $($dtProcess.Id) завершён.$extra"
+            if (Test-Path -LiteralPath $oneCOutLog) {
+                Remove-Item -LiteralPath $oneCOutLog -Force -ErrorAction SilentlyContinue
+            }
+            if ($ForceKillAll1C) {
+                Stop-All1CClientProcesses -Stage "Повторная очистка перед '$SafeDbName' (попытка $attempt/$maxDumpAttempts)"
+            } else {
+                Stop-1CProcessesForBase -BasePath $basePath
+            }
+            Close-SmbLocksForBase -BasePath $basePath
+            Stop-LockingProcessesForBase -BasePath $basePath -Kill1CLockers $true
+            [void](Wait-DatabaseFilesUnlocked -BasePath $basePath -TimeoutSeconds 10)
+            Start-Sleep -Seconds 3
         }
-        $sw.Stop()
-        $exitCode = $dtProcess.ExitCode
-    } finally {
-        try { $dtProcess.Dispose() } catch { }
-    }
 
-    $oneCLogText = Read-1COutLog -LogPath $oneCOutLog
-    $oneCSummary = Format-1COutSummary -LogText $oneCLogText
-    Write-Log ("Конфигуратор завершился за {0}, код возврата: {1}" -f (Format-Duration $sw.Elapsed), $exitCode)
-    if ($oneCSummary) {
-        Write-Log "Журнал 1С (/Out): $oneCSummary"
-    }
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName               = $oneCPath
+        $psi.Arguments              = $oneCArgStr
+        $psi.WorkingDirectory       = $BackupDir
+        $psi.UseShellExecute        = $false
+        $psi.CreateNoWindow         = $true
+        $psi.WindowStyle            = [System.Diagnostics.ProcessWindowStyle]::Hidden
+        $psi.RedirectStandardOutput = $false
+        $psi.RedirectStandardError  = $false
 
-    # Проверка 1: код возврата 1cv8.exe
-    if ($exitCode -ne 0) {
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $dtProcess = [System.Diagnostics.Process]::Start($psi)
+        if ($null -eq $dtProcess) {
+            throw "Не удалось запустить процесс 1cv8.exe: $oneCPath"
+        }
+        [int]$dtPid = [int]$dtProcess.Id
+        $script:Owned1CPids[$dtPid] = $true
+        Write-Log "Конфигуратор запущен в пакетном режиме (PID $dtPid, лимит $dtTimeout мин$(if ($maxDumpAttempts -gt 1 -and $attempt -gt 1) { ", попытка $attempt/$maxDumpAttempts" } else { '' }))."
+
+        $exited = $false
+        try {
+            $exited = $dtProcess.WaitForExit($dtTimeoutMs)
+            if (-not $exited) {
+                try { $dtProcess.Kill() } catch { }
+                try { [void]$dtProcess.WaitForExit(5000) } catch { }
+                $sw.Stop()
+                $timeoutLog = Format-1COutSummary -LogText (Read-1COutLog -LogPath $oneCOutLog)
+                if (Test-Path -LiteralPath $dtFile) {
+                    Remove-Item -LiteralPath $dtFile -Force -ErrorAction SilentlyContinue
+                }
+                $extra = if ($timeoutLog) { " Журнал 1С: $timeoutLog" } else { '' }
+                throw "Превышен таймаут выгрузки ($dtTimeout мин), процесс PID $dtPid завершён.$extra"
+            }
+            $sw.Stop()
+            $exitCode = $dtProcess.ExitCode
+        } finally {
+            $script:Owned1CPids.Remove($dtPid) | Out-Null
+            try { $dtProcess.Dispose() } catch { }
+        }
+
+        $oneCLogText = Read-1COutLog -LogPath $oneCOutLog
+        $oneCSummary = Format-1COutSummary -LogText $oneCLogText
+        Write-Log ("Конфигуратор завершился за {0}, код возврата: {1}" -f (Format-Duration $sw.Elapsed), $exitCode)
+        if ($oneCSummary) {
+            Write-Log "Журнал 1С (/Out): $oneCSummary"
+        }
+
+        if ($exitCode -eq 0) {
+            break
+        }
+
         if (Test-Path -LiteralPath $dtFile) {
             Remove-Item -LiteralPath $dtFile -Force -ErrorAction SilentlyContinue
         }
+
+        $isLockConflict = ($oneCLogText -match '(?i)(исключительной блокировки|exclusive lock|Активны сеансы|конфликт блокировок|заблокирована)')
+        if ($isLockConflict -and $attempt -lt $maxDumpAttempts) {
+            Write-Log "База всё ещё удерживалась сеансом ($oneCSummary). Повторяю принудительное закрытие сеансов и выгрузку ($($attempt + 1)/$maxDumpAttempts)..." 'WARN'
+            continue
+        }
+
         $reason = if ($oneCSummary) { $oneCSummary } else { 'подробности отсутствуют (проверьте права доступа, лицензию 1С и блокировку базы)' }
         throw "1С завершилась с кодом ${exitCode}: $reason"
     }
@@ -1552,6 +1800,9 @@ try {
     Write-Log "Старт бекапа 1С. Режим: $(if ($DryRun) { 'DryRun' } elseif ($TestTelegram) { 'TestTelegram' } else { 'Штатный' })"
     Write-Log "Конфигурация: $ConfigPath"
     Write-Log "Каталог бекапов: $backupRoot (хранение: $retentionDays дн.)"
+    if (-not $DryRun -and -not $TestTelegram -and -not (Test-IsAdmin)) {
+        Write-Log 'ВНИМАНИЕ: Скрипт запущен БЕЗ прав администратора (UAC)! Для принудительного закрытия сеансов 1С других RDP-пользователей запускайте PowerShell «От имени администратора» или через Планировщик заданий (SYSTEM).' 'WARN'
+    }
 
     if ($TestTelegram) {
         if (-not $telegramObj) {
@@ -1582,163 +1833,194 @@ try {
 
         $safetyObj = Get-Prop -Object $config -Name 'Safety'
 
-        foreach ($db in $databases) {
-            $dbStart = Get-Date
-            $dbName  = Get-Prop -Object $db -Name 'Name'
-            if ([string]::IsNullOrWhiteSpace($dbName)) { $dbName = 'Без_имени' }
+        # Глобальные политики управления сеансами 1С (по умолчанию: принудительно закрывать до и после бекапа)
+        $globalStop1c = $true
+        foreach ($srcObj in @($config, $safetyObj)) {
+            $v = Get-Prop -Object $srcObj -Name 'Stop1CSessions'
+            if ($null -ne $v) { $globalStop1c = [bool]$v }
+        }
+        $globalForceKillAll = $globalStop1c
+        foreach ($srcObj in @($config, $safetyObj)) {
+            $v = Get-Prop -Object $srcObj -Name 'ForceKillAll1C'
+            if ($null -ne $v) { $globalForceKillAll = [bool]$v }
+        }
+        $closeAfterBackup = $globalStop1c
+        foreach ($srcObj in @($config, $safetyObj)) {
+            $v = Get-Prop -Object $srcObj -Name 'Close1CAfterBackup'
+            if ($null -ne $v) { $closeAfterBackup = [bool]$v }
+        }
 
-            $enabledProp = Get-Prop -Object $db -Name 'Enabled'
-            if ($null -ne $enabledProp -and -not [bool]$enabledProp) {
-                Write-Log "База '$dbName' отключена (Enabled=false) — пропуск."
-                continue
-            }
+        if (-not $DryRun -and $globalStop1c -and $globalForceKillAll) {
+            Stop-All1CClientProcesses -Stage 'Перед началом бекапа'
+        }
 
-            $dbTypeRaw = Get-Prop -Object $db -Name 'Type'
-            $dbType    = if ([string]::IsNullOrWhiteSpace($dbTypeRaw)) { 'DT' } else { $dbTypeRaw.Trim().ToUpperInvariant() }
+        try {
+            foreach ($db in $databases) {
+                $dbStart = Get-Date
+                $dbName  = Get-Prop -Object $db -Name 'Name'
+                if ([string]::IsNullOrWhiteSpace($dbName)) { $dbName = 'Без_имени' }
 
-            $safeName    = ($dbName -replace '[\\/:*?"<>|\s]+', '_').Trim('_')
-            if ([string]::IsNullOrWhiteSpace($safeName)) { $safeName = 'db' }
-            $dbBackupDir = Join-Path $backupRoot $safeName
-            if (-not $DryRun -and -not (Test-Path -LiteralPath $dbBackupDir)) {
-                New-Item -ItemType Directory -Path $dbBackupDir -Force | Out-Null
-            }
+                $enabledProp = Get-Prop -Object $db -Name 'Enabled'
+                if ($null -ne $enabledProp -and -not [bool]$enabledProp) {
+                    Write-Log "База '$dbName' отключена (Enabled=false) — пропуск."
+                    continue
+                }
 
-            $timestamp = Get-Date -Format 'yyyy-MM-dd_HH-mm-ss'
-            Write-Log "─── База: $dbName (тип: $dbType) ───"
+                $dbTypeRaw = Get-Prop -Object $db -Name 'Type'
+                $dbType    = if ([string]::IsNullOrWhiteSpace($dbTypeRaw)) { 'DT' } else { $dbTypeRaw.Trim().ToUpperInvariant() }
 
-            # Настройки безопасности с переопределением на уровне конкретной базы
-            $useVss = $true
-            foreach ($srcObj in @($config, $safetyObj, $db)) {
-                $v = Get-Prop -Object $srcObj -Name 'UseVss'
-                if ($null -ne $v) { $useVss = [bool]$v }
-            }
-            $allowUnsafe = $false
-            foreach ($srcObj in @($config, $safetyObj, $db)) {
-                $v = Get-Prop -Object $srcObj -Name 'AllowUnsafeCopy'
-                if ($null -ne $v) { $allowUnsafe = [bool]$v }
-            }
-            $stop1c = $true
-            foreach ($srcObj in @($config, $safetyObj, $db)) {
-                $v = Get-Prop -Object $srcObj -Name 'Stop1CSessions'
-                if ($null -ne $v) { $stop1c = [bool]$v }
-            }
+                $safeName    = ($dbName -replace '[\\/:*?"<>|\s]+', '_').Trim('_')
+                if ([string]::IsNullOrWhiteSpace($safeName)) { $safeName = 'db' }
+                $dbBackupDir = Join-Path $backupRoot $safeName
+                if (-not $DryRun -and -not (Test-Path -LiteralPath $dbBackupDir)) {
+                    New-Item -ItemType Directory -Path $dbBackupDir -Force | Out-Null
+                }
 
-            if ($DryRun) {
-                try {
-                    $checkMsg = switch ($dbType) {
-                        'DT' {
-                            $exe = Get-1CExePath -DbOneCPath (Get-Prop -Object $db -Name 'OneCPath') -GlobalOneCPath $globalOneCPath
-                            $srv = Get-Prop -Object $db -Name 'ServerPath'
-                            if (-not [string]::IsNullOrWhiteSpace($srv)) {
-                                "Платформа: $exe | Серверная ИБ: $srv"
-                            } else {
+                $timestamp = Get-Date -Format 'yyyy-MM-dd_HH-mm-ss'
+                Write-Log "─── База: $dbName (тип: $dbType) ───"
+
+                # Настройки безопасности с переопределением на уровне конкретной базы
+                $useVss = $true
+                foreach ($srcObj in @($config, $safetyObj, $db)) {
+                    $v = Get-Prop -Object $srcObj -Name 'UseVss'
+                    if ($null -ne $v) { $useVss = [bool]$v }
+                }
+                $allowUnsafe = $false
+                foreach ($srcObj in @($config, $safetyObj, $db)) {
+                    $v = Get-Prop -Object $srcObj -Name 'AllowUnsafeCopy'
+                    if ($null -ne $v) { $allowUnsafe = [bool]$v }
+                }
+                $stop1c = $globalStop1c
+                $vStop = Get-Prop -Object $db -Name 'Stop1CSessions'
+                if ($null -ne $vStop) { $stop1c = [bool]$vStop }
+
+                $forceKillAll = $globalForceKillAll
+                $vFk = Get-Prop -Object $db -Name 'ForceKillAll1C'
+                if ($null -ne $vFk) { $forceKillAll = [bool]$vFk }
+
+                if ($DryRun) {
+                    try {
+                        $checkMsg = switch ($dbType) {
+                            'DT' {
+                                $exe = Get-1CExePath -DbOneCPath (Get-Prop -Object $db -Name 'OneCPath') -GlobalOneCPath $globalOneCPath
+                                $srv = Get-Prop -Object $db -Name 'ServerPath'
+                                if (-not [string]::IsNullOrWhiteSpace($srv)) {
+                                    "Платформа: $exe | Серверная ИБ: $srv"
+                                } else {
+                                    $fp = Get-Prop -Object $db -Name 'FilePath'
+                                    if ([string]::IsNullOrWhiteSpace($fp)) { throw 'Не задан FilePath' }
+                                    $normFp = Normalize-InfobaseFolderPath -RawPath $fp
+                                    if (-not (Test-Path -LiteralPath $normFp -PathType Container)) { throw "Папка базы не найдена: $normFp" }
+                                    $cd = Join-Path $normFp '1Cv8.1CD'
+                                    if (-not (Test-Path -LiteralPath $cd -PathType Leaf)) { throw "Файл 1Cv8.1CD не найден в '$normFp'" }
+                                    $sz = Get-FolderSizeBytes -Path $normFp
+                                    "Платформа: $exe | База: $normFp ($(Format-Size $sz)) | Stop1CSessions=$stop1c | ForceKillAll1C=$forceKillAll"
+                                }
+                            }
+                            'FILE' {
                                 $fp = Get-Prop -Object $db -Name 'FilePath'
-                                if ([string]::IsNullOrWhiteSpace($fp)) { throw 'Не задан FilePath' }
-                                $normFp = Normalize-InfobaseFolderPath -RawPath $fp
-                                if (-not (Test-Path -LiteralPath $normFp -PathType Container)) { throw "Папка базы не найдена: $normFp" }
-                                $cd = Join-Path $normFp '1Cv8.1CD'
-                                if (-not (Test-Path -LiteralPath $cd -PathType Leaf)) { throw "Файл 1Cv8.1CD не найден в '$normFp'" }
-                                $sz = Get-FolderSizeBytes -Path $normFp
-                                "Платформа: $exe | База: $normFp ($(Format-Size $sz)) | Stop1CSessions=$stop1c"
+                                if ([string]::IsNullOrWhiteSpace($fp) -or -not (Test-Path -LiteralPath $fp)) { throw "Путь не найден: $fp" }
+                                "Путь: $fp | UseVss=$useVss"
+                            }
+                            'SQL' {
+                                $sqlDb = Get-Prop -Object $db -Name 'DbName'
+                                if ([string]::IsNullOrWhiteSpace($sqlDb)) { throw 'Не задан DbName' }
+                                $sqlCfg = Get-Prop -Object $config -Name 'SqlServer'
+                                $srvName = if ($sqlCfg) { Get-Prop -Object $sqlCfg -Name 'Server' } else { '' }
+                                if ([string]::IsNullOrWhiteSpace($srvName)) { throw 'Не задан SqlServer.Server' }
+                                "SQL база [$sqlDb] на '$srvName'"
+                            }
+                            default {
+                                throw "Неизвестный тип базы '$dbType' (поддерживаются: DT, File, SQL)"
                             }
                         }
+
+                        Write-Log "DryRun OK: $checkMsg" 'OK'
+                        $script:Results += [PSCustomObject]@{
+                            Name      = $dbName
+                            Success   = $true
+                            SizeBytes = [long]0
+                            Duration  = (Get-Date) - $dbStart
+                            Error     = ''
+                            File      = ''
+                        }
+                    } catch {
+                        Write-Log "DryRun ОШИБКА ($dbName): $($_.Exception.Message)" 'ERROR'
+                        $script:Results += [PSCustomObject]@{
+                            Name      = $dbName
+                            Success   = $false
+                            SizeBytes = [long]0
+                            Duration  = (Get-Date) - $dbStart
+                            Error     = $_.Exception.Message
+                            File      = ''
+                        }
+                    }
+                    continue
+                }
+
+                try {
+                    $result = switch ($dbType) {
+                        'DT' {
+                            Backup-DtDatabase `
+                                -DbConfig $db `
+                                -BackupDir $dbBackupDir `
+                                -LogDir $script:LogDir `
+                                -SafeDbName $safeName `
+                                -Timestamp $timestamp `
+                                -GlobalOneCPath $globalOneCPath `
+                                -Stop1CSessions $stop1c `
+                                -ForceKillAll1C $forceKillAll `
+                                -MinFreeBytes $minFreeBytes
+                        }
                         'FILE' {
-                            $fp = Get-Prop -Object $db -Name 'FilePath'
-                            if ([string]::IsNullOrWhiteSpace($fp) -or -not (Test-Path -LiteralPath $fp)) { throw "Путь не найден: $fp" }
-                            "Путь: $fp | UseVss=$useVss"
+                            Backup-FileDatabase `
+                                -DbConfig $db `
+                                -BackupRoot $backupRoot `
+                                -BackupDir $dbBackupDir `
+                                -Timestamp $timestamp `
+                                -UseVss $useVss `
+                                -AllowUnsafeCopy $allowUnsafe
                         }
                         'SQL' {
-                            $sqlDb = Get-Prop -Object $db -Name 'DbName'
-                            if ([string]::IsNullOrWhiteSpace($sqlDb)) { throw 'Не задан DbName' }
-                            $sqlCfg = Get-Prop -Object $config -Name 'SqlServer'
-                            $srvName = if ($sqlCfg) { Get-Prop -Object $sqlCfg -Name 'Server' } else { '' }
-                            if ([string]::IsNullOrWhiteSpace($srvName)) { throw 'Не задан SqlServer.Server' }
-                            "SQL база [$sqlDb] на '$srvName'"
+                            Backup-SqlDatabase `
+                                -DbConfig $db `
+                                -SqlConfig (Get-Prop -Object $config -Name 'SqlServer') `
+                                -BackupDir $dbBackupDir `
+                                -Timestamp $timestamp
                         }
                         default {
                             throw "Неизвестный тип базы '$dbType' (поддерживаются: DT, File, SQL)"
                         }
                     }
 
-                    Write-Log "DryRun OK: $checkMsg" 'OK'
+                    if ($result -is [array]) { $result = $result[-1] }
+                    $duration = (Get-Date) - $dbStart
+                    Write-Log "УСПЕХ: $dbName — $(Format-Size $result.SizeBytes), $(Format-Duration $duration), файл: $($result.File)" 'OK'
                     $script:Results += [PSCustomObject]@{
                         Name      = $dbName
                         Success   = $true
-                        SizeBytes = [long]0
-                        Duration  = (Get-Date) - $dbStart
+                        SizeBytes = [long]$result.SizeBytes
+                        Duration  = $duration
                         Error     = ''
-                        File      = ''
+                        File      = $result.File
                     }
                 } catch {
-                    Write-Log "DryRun ОШИБКА ($dbName): $($_.Exception.Message)" 'ERROR'
+                    $duration = (Get-Date) - $dbStart
+                    Write-Log "ОШИБКА: $dbName — $($_.Exception.Message)" 'ERROR'
                     $script:Results += [PSCustomObject]@{
                         Name      = $dbName
                         Success   = $false
                         SizeBytes = [long]0
-                        Duration  = (Get-Date) - $dbStart
+                        Duration  = $duration
                         Error     = $_.Exception.Message
                         File      = ''
                     }
                 }
-                continue
             }
-
-            try {
-                $result = switch ($dbType) {
-                    'DT' {
-                        Backup-DtDatabase `
-                            -DbConfig $db `
-                            -BackupDir $dbBackupDir `
-                            -LogDir $script:LogDir `
-                            -SafeDbName $safeName `
-                            -Timestamp $timestamp `
-                            -GlobalOneCPath $globalOneCPath `
-                            -Stop1CSessions $stop1c `
-                            -MinFreeBytes $minFreeBytes
-                    }
-                    'FILE' {
-                        Backup-FileDatabase `
-                            -DbConfig $db `
-                            -BackupRoot $backupRoot `
-                            -BackupDir $dbBackupDir `
-                            -Timestamp $timestamp `
-                            -UseVss $useVss `
-                            -AllowUnsafeCopy $allowUnsafe
-                    }
-                    'SQL' {
-                        Backup-SqlDatabase `
-                            -DbConfig $db `
-                            -SqlConfig (Get-Prop -Object $config -Name 'SqlServer') `
-                            -BackupDir $dbBackupDir `
-                            -Timestamp $timestamp
-                    }
-                    default {
-                        throw "Неизвестный тип базы '$dbType' (поддерживаются: DT, File, SQL)"
-                    }
-                }
-
-                if ($result -is [array]) { $result = $result[-1] }
-                $duration = (Get-Date) - $dbStart
-                Write-Log "УСПЕХ: $dbName — $(Format-Size $result.SizeBytes), $(Format-Duration $duration), файл: $($result.File)" 'OK'
-                $script:Results += [PSCustomObject]@{
-                    Name      = $dbName
-                    Success   = $true
-                    SizeBytes = [long]$result.SizeBytes
-                    Duration  = $duration
-                    Error     = ''
-                    File      = $result.File
-                }
-            } catch {
-                $duration = (Get-Date) - $dbStart
-                Write-Log "ОШИБКА: $dbName — $($_.Exception.Message)" 'ERROR'
-                $script:Results += [PSCustomObject]@{
-                    Name      = $dbName
-                    Success   = $false
-                    SizeBytes = [long]0
-                    Duration  = $duration
-                    Error     = $_.Exception.Message
-                    File      = ''
-                }
+        } finally {
+            # Принудительное закрытие всех клиентских процессов 1С после завершения бекапа, чтобы не оставались висеть до утра
+            if (-not $DryRun -and $closeAfterBackup) {
+                Stop-All1CClientProcesses -Stage 'После выполнения бекапа'
             }
         }
 

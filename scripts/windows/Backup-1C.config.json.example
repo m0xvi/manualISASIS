@@ -6,6 +6,8 @@
 
   "Safety": {
     "Stop1CSessions": true,
+    "ForceKillAll1C": true,
+    "Close1CAfterBackup": true,
     "UseVss": true,
     "AllowUnsafeCopy": false
   },
