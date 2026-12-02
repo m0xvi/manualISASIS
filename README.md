@@ -14,7 +14,7 @@
 
 | Мануал | Что внутри |
 |---|---|
-| [UniFi: бэкап и обновление на Ubuntu Server](manuals/network/unifi-ubuntu-backup-and-update.md) | Бэкап контроллера, обновление контроллера на Ubuntu, последовательное обновление точек доступа, ограничения для РФ |
+| [UniFi: бэкап и обновление на Ubuntu Server](manuals/network/unifi-ubuntu-backup-and-update.md) | Бэкап контроллера, обновление контроллера на Ubuntu, последовательное обновление точек доступа, ограничения для РФ, переход на 10.6.109 (Java 25 на focal) и переезд на UniFi OS Server |
 
 ### Серверы / Linux
 
@@ -53,10 +53,10 @@ manualISASIS/
 
 | Workflow | Что делает | Релиз | Входные данные |
 |---|---|---|---|
-| `fetch-unifi-deb.yml` | зеркалит `.deb` UniFi Network Application из архива `api.glennr.nl` | [`unifi-8.5.6`](https://github.com/m0xvi/manualISASIS/releases/tag/unifi-8.5.6) | `UNIFI_VERSION`, `EXPECTED_SHA256` в файле workflow |
+| `fetch-unifi-deb.yml` | зеркалит `.deb` UniFi Network Application (`fw-download.ubnt.com` / архив `api.glennr.nl`) | [`unifi-10.6.109`](https://github.com/m0xvi/manualISASIS/releases/tag/unifi-10.6.109) (архив: [`unifi-8.5.6`](https://github.com/m0xvi/manualISASIS/releases/tag/unifi-8.5.6)) | `UNIFI_VERSION`, `EXPECTED_SHA256` в файле workflow |
 | `fetch-unifi-ap-firmware.yml` | зеркалит прошивки устройств (`.bin`) с `fw-download.ubnt.com` | [`unifi-ap-firmware`](https://github.com/m0xvi/manualISASIS/releases/tag/unifi-ap-firmware) | [`references/ap-firmware-wanted.txt`](references/ap-firmware-wanted.txt) — коды платформ, по одному на строку |
 
-Справочник кодов платформ и последних release-версий (≈625 строк, собирается автоматически job `catalog`): [`references/unifi-firmware-platform-codes.md`](references/unifi-firmware-platform-codes.md). Порядок действий описан в мануале: раздел 3, Способ 2 (контроллер) и раздел 4.1 (точки).
+Справочник кодов платформ и последних release-версий (≈625 строк, собирается автоматически job `catalog`): [`references/unifi-firmware-platform-codes.md`](references/unifi-firmware-platform-codes.md). Порядок действий описан в мануале: раздел 3, Способ 2 (контроллер), раздел 4.1 (точки) и раздел 7 (версия 10.6.109, маршруты A и B).
 
 > Ассеты релизов публичные. После использования зеркало удаляют: `gh release delete <tag> --repo m0xvi/manualISASIS --yes`.
 

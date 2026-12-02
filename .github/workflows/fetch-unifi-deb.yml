@@ -2,7 +2,7 @@ name: fetch-unifi-deb
 
 # Зачем: сервер в РФ не может скачать .deb UniFi (dl.ui.com отдаёт 451, fw-download.ubnt.com — 403).
 # Раннеры GitHub находятся вне РФ, скачивают пакет и прикрепляют его к релизу этого репозитория.
-# Релиз приватного репозитория виден только владельцам репозитория.
+# Релиз публичного репозитория: сервер тянет файл напрямую по ссылке releases/download.
 on:
   push:
     paths:
@@ -16,18 +16,21 @@ jobs:
   fetch:
     runs-on: ubuntu-latest
     env:
-      UNIFI_VERSION: "8.5.6"
-      EXPECTED_SHA256: "6690a813c38f6f715c2b37fb36eadff6afa0d81a5b8d9729d4bbd63ac57fb690"
+      UNIFI_VERSION: "10.6.109"
+      EXPECTED_SHA256: "bbbd514b786c27bfc13c2e075e0ecd3b279dab12aa80077b4b351c3501662bf2"
     steps:
       - name: Download UniFi Network Application deb
         run: |
           set -uo pipefail
           urls=(
+            "https://fw-download.ubnt.com/data/unifi-controller/9f76-debian-10.6.109-4677f4e1-43c8-4302-ad07-de4a0af832c9.deb"
             "https://dl.ui.com/unifi/${UNIFI_VERSION}/unifi_sysvinit_all.deb"
-            "https://api.glennr.nl/api/download/network/${UNIFI_VERSION}/r/ac46-debian-8.5.6-6fddd742-ccbb-46ec-a892-2b8baeedf643.deb"
           )
-          dyn="$(curl -fsS "https://api.glennr.nl/api/network-release?version=${UNIFI_VERSION}" | jq -r '.download_link // empty')" || dyn=""
-          if [[ -n "${dyn}" ]]; then urls+=("${dyn}"); fi
+          # Динамические ссылки из API Glenn R.: основной хост Ubiquiti и архивное зеркало.
+          for q in "" "&server=archive"; do
+            dyn="$(curl -fsS "https://api.glennr.nl/api/network-release?version=${UNIFI_VERSION}${q}" | jq -r '.download_link // empty')" || dyn=""
+            if [[ -n "${dyn}" ]]; then urls+=("${dyn}"); fi
+          done
           ok=""
           for u in "${urls[@]}"; do
             echo "::group::trying ${u}"
@@ -55,11 +58,11 @@ jobs:
           gh release create "${tag}" "unifi_${UNIFI_VERSION}.deb" \
             --repo "${GITHUB_REPOSITORY}" \
             --title "UniFi Network Application ${UNIFI_VERSION} (deb mirror)" \
-            --notes "Зеркало официального пакета Ubiquiti для офлайн-установки в сетях с гео-блокировкой. sha256: ${EXPECTED_SHA256}" \
+            --notes "Зеркало официального пакета Ubiquiti для установки в сетях с гео-блокировкой. sha256: ${EXPECTED_SHA256}. Java 25, MongoDB 3.6-8.0. Последний релиз standalone Network Application." \
             || gh release upload "${tag}" "unifi_${UNIFI_VERSION}.deb" --repo "${GITHUB_REPOSITORY}" --clobber
       - name: Upload artifact (backup)
         uses: actions/upload-artifact@v4
         with:
-          name: unifi-8.5.6-deb
+          name: unifi-${{ env.UNIFI_VERSION }}-deb
           path: unifi_${{ env.UNIFI_VERSION }}.deb
           retention-days: 90
