@@ -74,10 +74,10 @@ $global:LASTEXITCODE = 0
 # ─────────────────────────────────────────────────────────────────────────────
 # Глобальное состояние
 # ─────────────────────────────────────────────────────────────────────────────
-$script:LogFile   = $null
-$script:LogDir    = $null
+$script:LogFile = $null
+$script:LogDir  = $null
 $script:StartTime = Get-Date
-$script:Results   = @()
+[object[]]$script:Results = @()
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Логирование и утилиты
@@ -230,15 +230,27 @@ function Read-JsonConfig {
         $raw = $raw.Substring(1)
     }
 
+    # Автоисправление одиночных обратных слэшей внутри Windows-путей вида "C:\...\bin\1cv8.exe" ДО разбора JSON,
+    # иначе последовательности \b (в \bin), \t, \n, \f, \r превращаются в управляющие символы вместо "\"
+    $drivePathEvaluator = [System.Text.RegularExpressions.MatchEvaluator]{
+        param($m)
+        $inner = $m.Groups[1].Value
+        $fixedInner = [regex]::Replace($inner, '(?<!\\)\\(?!\\)', '\\')
+        return ('"' + $fixedInner + '"')
+    }
+    $repaired = [regex]::Replace($raw, '"([A-Za-z]:\\[^"\r\n]*)"', $drivePathEvaluator)
+    if ($repaired -ne $raw) {
+        Write-Log 'JSON: одиночные "\" в Windows-путях конфига автоматически экранированы (включая \bin и др.). Рекомендуется использовать "\\" в JSON.' 'WARN'
+    }
+
     try {
-        return ($raw | ConvertFrom-Json)
+        return ($repaired | ConvertFrom-Json)
     } catch {
-        Write-Log 'JSON: ошибка разбора конфига, пробую автоисправление одиночных обратных слэшей...' 'WARN'
-        $fixed = $raw -replace '(?<!\\)\\(?![\\/bfnrtu"\r\n\t])', '\\'
-        if ($fixed -ne $raw) {
+        $fallback = [regex]::Replace($repaired, '(?<!\\)\\(?![\\/bfnrtu"\r\n\t])', '\\')
+        if ($fallback -ne $repaired) {
             try {
-                $parsed = $fixed | ConvertFrom-Json
-                Write-Log 'JSON: конфиг прочитан после замены одиночных "\" на "\\". Исправьте пути в JSON-файле.' 'WARN'
+                $parsed = $fallback | ConvertFrom-Json
+                Write-Log 'JSON: конфиг прочитан после автоэкранирования обратных слэшей.' 'WARN'
                 return $parsed
             } catch { }
         }
@@ -287,7 +299,7 @@ function Resolve-ConfiguredOneCExe {
         if (Test-Path -LiteralPath $directExe -PathType Leaf) { return $directExe }
         $binExe = Join-Path $p 'bin\1cv8.exe'
         if (Test-Path -LiteralPath $binExe -PathType Leaf) { return $binExe }
-        $subCandidates = @(Get-ChildItem -Path (Join-Path $p '*\bin\1cv8.exe') -File -ErrorAction SilentlyContinue)
+        [object[]]$subCandidates = @(Get-ChildItem -Path (Join-Path $p '*\bin\1cv8.exe') -File -ErrorAction SilentlyContinue)
         if ($subCandidates.Count -gt 0) {
             return (Select-BestOneCExe -Files $subCandidates)
         }
@@ -299,7 +311,7 @@ function Resolve-ConfiguredOneCExe {
 function Select-BestOneCExe {
     param([Parameter(Mandatory = $true)][array]$Files)
 
-    $scored = @()
+    [object[]]$scored = @()
     $seen = @{}
     foreach ($f in $Files) {
         if ($null -eq $f) { continue }
@@ -397,14 +409,24 @@ function Test-CommandLineMatchesBase {
     return ($CommandLine -match $pattern)
 }
 
+function Format-PidList {
+    param([AllowNull()][object[]]$Processes)
+    if ($null -eq $Processes -or $Processes.Count -eq 0) { return '' }
+    [string[]]$pids = @()
+    foreach ($p in $Processes) {
+        if ($null -ne $p) { $pids += "$($p.Id)" }
+    }
+    return ($pids -join ', ')
+}
+
 function Get-1CProcessesForBase {
     param(
         [Parameter(Mandatory = $true)][string]$BasePath,
         [switch]$DumpOnly
     )
-    $found = @()
+    [object[]]$found = @()
     try {
-        $procs = @(Get-CimInstance Win32_Process -Filter "Name='1cv8.exe' OR Name='1cv8c.exe' OR Name='1cv8s.exe'" -ErrorAction Stop)
+        [object[]]$procs = @(Get-CimInstance Win32_Process -Filter "Name='1cv8.exe' OR Name='1cv8c.exe' OR Name='1cv8s.exe'" -ErrorAction Stop)
         foreach ($proc in $procs) {
             if ($proc.ProcessId -eq $PID) { continue }
             $cmd = $proc.CommandLine
@@ -419,14 +441,14 @@ function Get-1CProcessesForBase {
     } catch {
         Write-Log "Не удалось получить список процессов 1С через WMI/CIM: $($_.Exception.Message)" 'WARN'
     }
-    return $found
+    return ,$found
 }
 
 function Stop-StaleDumpProcesses {
     param([Parameter(Mandatory = $true)][string]$BasePath)
-    $stale = @(Get-1CProcessesForBase -BasePath $BasePath -DumpOnly)
+    [object[]]$stale = @(Get-1CProcessesForBase -BasePath $BasePath -DumpOnly)
     if ($stale.Count -eq 0) { return }
-    Write-Log "Найдены зависшие процессы прошлых выгрузок /DumpIB для '$BasePath' (PID: $($stale.Id -join ', ')) — завершаю." 'WARN'
+    Write-Log "Найдены зависшие процессы прошлых выгрузок /DumpIB для '$BasePath' (PID: $(Format-PidList $stale)) — завершаю." 'WARN'
     foreach ($p in $stale) {
         try {
             Stop-Process -Id $p.Id -Force -ErrorAction Stop
@@ -445,13 +467,13 @@ function Stop-1CProcessesForBase {
         [int]$ForceWaitSeconds = 5
     )
 
-    $procs = @(Get-1CProcessesForBase -BasePath $BasePath)
+    [object[]]$procs = @(Get-1CProcessesForBase -BasePath $BasePath)
     if ($procs.Count -eq 0) {
         Write-Log "Активных локальных сессий 1С для '$BasePath' не обнаружено."
         return
     }
 
-    Write-Log "Найдено активных сессий 1С для '$BasePath': $($procs.Count) (PID: $($procs.Id -join ', ')). Пробую штатное закрытие окна..." 'WARN'
+    Write-Log "Найдено активных сессий 1С для '$BasePath': $($procs.Count) (PID: $(Format-PidList $procs)). Пробую штатное закрытие окна..." 'WARN'
 
     # Шаг 1: мягкое закрытие главного окна, чтобы 1С корректно сбросила кэш файловой базы
     $sentClose = $false
@@ -470,7 +492,7 @@ function Stop-1CProcessesForBase {
         $deadline = (Get-Date).AddSeconds($GracefulWaitSeconds)
         while ((Get-Date) -lt $deadline) {
             Start-Sleep -Seconds 1
-            $stillAlive = @(Get-1CProcessesForBase -BasePath $BasePath)
+            [object[]]$stillAlive = @(Get-1CProcessesForBase -BasePath $BasePath)
             if ($stillAlive.Count -eq 0) {
                 Write-Log "Все сессии 1С для '$BasePath' штатно завершились."
                 Start-Sleep -Seconds 2
@@ -480,9 +502,9 @@ function Stop-1CProcessesForBase {
     }
 
     # Шаг 2: принудительное завершение оставшихся процессов (диалог подтверждения выхода, фоновый процесс и т.п.)
-    $remain = @(Get-1CProcessesForBase -BasePath $BasePath)
+    [object[]]$remain = @(Get-1CProcessesForBase -BasePath $BasePath)
     if ($remain.Count -gt 0) {
-        Write-Log "Принудительное завершение оставшихся сессий 1С для '$BasePath' (PID: $($remain.Id -join ', '))..." 'WARN'
+        Write-Log "Принудительное завершение оставшихся сессий 1С для '$BasePath' (PID: $(Format-PidList $remain))..." 'WARN'
         foreach ($proc in $remain) {
             try {
                 Stop-Process -Id $proc.Id -Force -ErrorAction Stop
@@ -501,9 +523,23 @@ function Read-1COutLog {
     param([Parameter(Mandatory = $true)][string]$LogPath)
     if (-not (Test-Path -LiteralPath $LogPath)) { return '' }
     try {
-        $txt = [System.IO.File]::ReadAllText($LogPath, [System.Text.Encoding]::UTF8)
-        if ($null -eq $txt) { return '' }
-        return $txt.Trim()
+        [byte[]]$bytes = [System.IO.File]::ReadAllBytes($LogPath)
+        if ($null -eq $bytes -or $bytes.Length -eq 0) { return '' }
+        # UTF-8 с BOM
+        if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) {
+            return ([System.Text.Encoding]::UTF8.GetString($bytes, 3, $bytes.Length - 3)).Trim()
+        }
+        # Пробуем строгий UTF-8 без BOM; если байты невалидны — 1С записала журнал в Windows-1251 / системной ANSI
+        try {
+            $strictUtf8 = New-Object System.Text.UTF8Encoding($false, $true)
+            return ($strictUtf8.GetString($bytes)).Trim()
+        } catch {
+            try {
+                return ([System.Text.Encoding]::GetEncoding(1251).GetString($bytes)).Trim()
+            } catch {
+                return ([System.Text.Encoding]::Default.GetString($bytes)).Trim()
+            }
+        }
     } catch {
         return ''
     }
@@ -512,7 +548,7 @@ function Read-1COutLog {
 function Format-1COutSummary {
     param([AllowNull()][string]$LogText)
     if ([string]::IsNullOrWhiteSpace($LogText)) { return '' }
-    $lines = @($LogText -split "\r?\n" | ForEach-Object { $_.Trim() } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    [object[]]$lines = @($LogText -split "\r?\n" | ForEach-Object { $_.Trim() } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
     if ($lines.Count -eq 0) { return '' }
     $joined = ($lines | Select-Object -First 6) -join ' | '
     if ($joined.Length -gt 350) {
@@ -575,9 +611,9 @@ function Backup-DtDatabase {
         if ($Stop1CSessions) {
             Stop-1CProcessesForBase -BasePath $basePath
         } else {
-            $running = @(Get-1CProcessesForBase -BasePath $basePath)
+            [object[]]$running = @(Get-1CProcessesForBase -BasePath $basePath)
             if ($running.Count -gt 0) {
-                Write-Log "ВНИМАНИЕ: база открыта в процессах 1С (PID: $($running.Id -join ', ')), а Stop1CSessions=false. Конфигуратор требует монопольного доступа." 'WARN'
+                Write-Log "ВНИМАНИЕ: база открыта в процессах 1С (PID: $(Format-PidList $running)), а Stop1CSessions=false. Конфигуратор требует монопольного доступа." 'WARN'
             }
         }
 
@@ -627,6 +663,7 @@ function Backup-DtDatabase {
         ('/DumpIB"{0}"' -f $dtFile),
         ('/Out"{0}"' -f $oneCOutLog),
         '-NoTruncate',
+        '/DisableSplash',
         '/DisableStartupDialogs',
         '/DisableStartupMessages'
     )
@@ -800,7 +837,7 @@ function Remove-VssShadowCopy {
             Invoke-CimMethod -CimInstance $shadow -MethodName Delete -ErrorAction Stop | Out-Null
             Write-Log "VSS: снимок $ID удалён."
             if ($RegistryFile -and (Test-Path -LiteralPath $RegistryFile)) {
-                $kept = @(Get-Content -LiteralPath $RegistryFile -ErrorAction SilentlyContinue | Where-Object { $_ -and $_ -ne $ID })
+                [object[]]$kept = @(Get-Content -LiteralPath $RegistryFile -ErrorAction SilentlyContinue | Where-Object { $_ -and $_ -ne $ID })
                 if ($kept.Count -eq 0) { Remove-Item -LiteralPath $RegistryFile -Force -ErrorAction SilentlyContinue }
                 else { Set-Content -LiteralPath $RegistryFile -Value $kept -Encoding UTF8 -ErrorAction SilentlyContinue }
             }
@@ -818,15 +855,15 @@ function Remove-StaleShadowCopies {
     $registryFile = Get-ShadowRegistryFile -BackupRoot $BackupRoot
     if (-not (Test-Path -LiteralPath $registryFile)) { return }
     $cutoff = (Get-Date).AddHours(-$IdleHours)
-    $ids = @(Get-Content -LiteralPath $registryFile -ErrorAction SilentlyContinue | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    [object[]]$ids = @(Get-Content -LiteralPath $registryFile -ErrorAction SilentlyContinue | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
     if ($ids.Count -eq 0) { return }
     try {
-        $shadows = @(Get-CimInstance Win32_ShadowCopy -Namespace root/cimv2 -ErrorAction Stop)
+        [object[]]$shadows = @(Get-CimInstance Win32_ShadowCopy -Namespace root/cimv2 -ErrorAction Stop)
     } catch {
         Write-Log "VSS: не удалось получить список снимков: $($_.Exception.Message)" 'WARN'
         return
     }
-    $kept = @()
+    [object[]]$kept = @()
     foreach ($id in $ids) {
         $s = $shadows | Where-Object { $_.ID -eq $id } | Select-Object -First 1
         if (-not $s) { continue }
@@ -906,9 +943,9 @@ function Backup-FileDatabase {
     $shadowRegistryFile = Get-ShadowRegistryFile -BackupRoot $BackupRoot
 
     $basePathForCheck = if ($item.PSIsContainer) { $src } else { $item.DirectoryName }
-    $running = @(Get-1CProcessesForBase -BasePath $basePathForCheck)
+    [object[]]$running = @(Get-1CProcessesForBase -BasePath $basePathForCheck)
     if ($running.Count -gt 0) {
-        Write-Log "Активны процессы 1С для '${basePathForCheck}': PID $($running.Id -join ', ')" 'WARN'
+        Write-Log "Активны процессы 1С для '${basePathForCheck}': PID $(Format-PidList $running)" 'WARN'
     }
 
     $vssOk = $false
@@ -1378,12 +1415,12 @@ function Send-TelegramMessage {
 
 function Build-TelegramReport {
     param(
-        [Parameter(Mandatory = $true)][array]$Results,
+        [Parameter(Mandatory = $true)][object[]]$Results,
         [Parameter(Mandatory = $true)][TimeSpan]$TotalDuration,
         [bool]$IsDryRun = $false
     )
 
-    $successResults = @($Results | Where-Object { $_.Success })
+    [object[]]$successResults = @($Results | Where-Object { $_.Success })
     $successCount   = $successResults.Count
     $failCount      = $Results.Count - $successCount
 
@@ -1532,7 +1569,10 @@ try {
         Test-DiskSpace -Path $backupRoot -MinFreeBytes $minFreeBytes
 
         $databasesRaw = Get-Prop -Object $config -Name 'Databases'
-        $databases    = if ($null -ne $databasesRaw) { @($databasesRaw) } else { @() }
+        [object[]]$databases = @()
+        if ($null -ne $databasesRaw) {
+            $databases = @($databasesRaw)
+        }
         if ($databases.Count -eq 0) {
             throw 'В конфиге не задано ни одной базы в массиве Databases.'
         }
@@ -1676,6 +1716,7 @@ try {
                     }
                 }
 
+                if ($result -is [array]) { $result = $result[-1] }
                 $duration = (Get-Date) - $dbStart
                 Write-Log "УСПЕХ: $dbName — $(Format-Size $result.SizeBytes), $(Format-Duration $duration), файл: $($result.File)" 'OK'
                 $script:Results += [PSCustomObject]@{
@@ -1706,7 +1747,7 @@ try {
         }
 
         $totalDuration  = (Get-Date) - $script:StartTime
-        $successResults = @($script:Results | Where-Object { $_.Success })
+        [object[]]$successResults = @($script:Results | Where-Object { $_.Success })
         $successCount   = $successResults.Count
 
         Write-Log '═══════════════════════════════════════════════════════════════'

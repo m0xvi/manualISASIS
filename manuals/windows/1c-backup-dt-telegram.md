@@ -29,15 +29,15 @@
 - Единственный штатный способ тихо выгрузить `.dt` силами платформы — запуск толстого исполняемого файла **`1cv8.exe` в пакетном режиме Конфигуратора (`DESIGNER`)**:
 
 ```text
-"C:\Program Files\1cv8\8.3.xx.xxxx\bin\1cv8.exe" DESIGNER /F"D:\1C\Accounting" /N"Администратор" /P"***" /DumpIB"D:\Backup\1C\Бухгалтерия\2026-12-02_02-00-00.dt" /Out"D:\Backup\1C\logs\1c_Бухгалтерия_2026-12-02_02-00-00.log" -NoTruncate /DisableStartupDialogs /DisableStartupMessages
+"C:\Program Files\1cv8\8.3.xx.xxxx\bin\1cv8.exe" DESIGNER /F"D:\1C\Accounting" /N"Администратор" /P"***" /DumpIB"D:\Backup\1C\Бухгалтерия\2026-12-02_02-00-00.dt" /Out"D:\Backup\1C\logs\1c_Бухгалтерия_2026-12-02_02-00-00.log" -NoTruncate /DisableSplash /DisableStartupDialogs /DisableStartupMessages
 ```
 
 Что делает `Backup-1C.ps1`:
 
 1. Сам находит самую свежую **64-битную** версию `1cv8.exe` по `[version]` (исключая `1cv8c.exe` и `1cestart.exe`).
 2. При `Stop1CSessions: true` закрывает сеансы **только текущей базы** (проверка строгой границы пути `/F`, чтобы база `D:\1C\UT` не задела `D:\1C\UT_Test`): сначала штатно через `CloseMainWindow()`, а зависшие на диалогах подтверждения — через `Stop-Process -Force`.
-3. Запускает `DESIGNER /DumpIB` с подавлением всех стартовых и модальных диалогов (`/DisableStartupDialogs /DisableStartupMessages`) и жёстким таймаутом `DtTimeoutMinutes`.
-4. Проверяет успех по **трём критериям**: код возврата `0` + ненулевой размер `.dt` + разбор файла `/Out` от 1С (если 1С отказала — точный текст причины из `/Out` попадает в лог и в сообщение Telegram).
+3. Запускает `DESIGNER /DumpIB` с подавлением заставки и всех стартовых/модальных диалогов (`/DisableSplash /DisableStartupDialogs /DisableStartupMessages`) и жёстким таймаутом `DtTimeoutMinutes`.
+4. Проверяет успех по **трём критериям**: код возврата `0` + ненулевой размер `.dt` + разбор файла `/Out` от 1С с автоопределением кодировки UTF-8 / Windows-1251 (если 1С отказала — точный текст причины из `/Out` попадает в лог и в сообщение Telegram).
 5. Сжимает `.dt` → `.dt.zip` через `7z.exe` (если установлен 7-Zip) либо через потоковый `.NET System.IO.Compression.ZipFile` с поддержкой **ZIP64** (работает на базах > 2 ГБ и > 4 ГБ, где штатный `Compress-Archive` в PowerShell 5.1 падает).
 
 > **Важно по кодировке `.ps1`:** в Windows PowerShell 5.1 скрипты с кириллицей обязаны быть сохранены в **UTF-8 with BOM** (в репозитории BOM уже выставлен). Не пересохраняйте `.ps1` в UTF-8 без BOM.
