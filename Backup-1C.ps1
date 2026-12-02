@@ -843,8 +843,9 @@ function Backup-DtDatabase {
     $command = 'ВыгрузитьИнформационнуюБазу(\"' + $dtPathFor1C + '\"); ЗавершитьРаботуСистемы();'
 
     # Строка аргументов: 1cv8.exe ENTERPRISE /F "путь базы" /C "команда" /N "user" /P "pass"
-    # Важно: передаём Start-Process -ArgumentList как ОДНУЮ СТРИКУ, а не массив —
-    # иначе PowerShell портит кавычки, и 1cv8.exe не распознаёт /C -> открывает GUI.
+    # Важно: строка аргументов собирается так, чтобы CreateProcess (через
+    # ProcessStartInfo / UseShellExecute=$false) получил её дословно — без
+    # пере-кавычек PowerShell, которые ломают /C и запускают GUI вместо консоли.
     $oneCArgStr = "ENTERPRISE /F `"$basePath`" /C `"$command`""
     $user = Get-Prop -Object $DbConfig -Name 'User'
     $pass = Get-Prop -Object $DbConfig -Name 'Password'
@@ -861,29 +862,37 @@ function Backup-DtDatabase {
     $dtTimeoutRaw = Get-Prop -Object $DbConfig -Name 'DtTimeoutMinutes'
     if ($dtTimeoutRaw) { $dtTimeout = [int]$dtTimeoutRaw }
     $dtProcess = $null
-    $dtJob = $null
     $dtStart = Get-Date
     try {
-        $dtProcess = Start-Process -FilePath $oneCPath -ArgumentList $oneCArgStr -PassThru -NoNewWindow
-        $watchdog = {
-            param($proc, $minutes)
-            $secs = $minutes * 60
-            $proc.WaitForExit($secs * 1000)
-            if (-not $proc.HasExited) {
-                try { $proc.Kill() } catch { }
-            }
+        # Запуск через ProcessStartInfo напрямую — минуя Start-Process.
+        # Start-Process -ArgumentList <строка> в PS 5.1 ре-кавычивает аргументы и
+        # ломает обратные слэши в путях 1C (\...) и эскейпы \" — в результате
+        # /C не доходит до 1cv8.exe, и запускается графический интерфейс вместо
+        # консольной выгрузки. UseShellExecute=$false передаёт строку аргументов
+        # в CreateProcess дословно, без вмешательства PowerShell.
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $oneCPath
+        $psi.Arguments = $oneCArgStr
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.RedirectStandardOutput = $false
+        $psi.RedirectStandardError = $false
+        $dtProcess = [System.Diagnostics.Process]::Start($psi)
+        # Тайм-аут: ждём выхода с таймаутом напрямую (без воркера — Process
+        # не сериализуется в Start-Job). Если не выходит — инициируем убийство.
+        $dtTimeoutMs = $dtTimeout * 60 * 1000
+        $exited = $dtProcess.WaitForExit($dtTimeoutMs)
+        if (-not $exited) {
+            try { $dtProcess.Kill() } catch { }
+            try { $dtProcess.WaitForExit(5000) | Out-Null } catch { }
+            throw "1С выгрузка не завершилась за $dtTimeout мин. Дочерний процесс выгрузки завершён скриптом. Ворки пользователей не затронуты."
         }
-        $dtJob = Start-Job -ScriptBlock $watchdog -ArgumentList $dtProcess, $dtTimeout -ErrorAction Stop
-        $dtProcess.WaitForExit() | Out-Null
         $elapsed = (Get-Date) - $dtStart
         if ($elapsed.TotalMinutes -ge $dtTimeout) {
             throw "1С выгрузка не завершилась за $dtTimeout мин. Дочерний процесс выгрузки завершён скриптом. Ворки пользователей не затронуты."
         }
     } finally {
-        if ($dtJob) {
-            try { Stop-Job -Job $dtJob -ErrorAction SilentlyContinue } catch { }
-            try { Remove-Job -Job $dtJob -Force -ErrorAction SilentlyContinue } catch { }
-        }
+        # Воркер убран: процесс завершён либо сам, либо через тайм-аут выше.
     }
     if ($dtProcess -and -not $dtProcess.HasExited) {
         throw "1С выгрузка не завершилась за $dtTimeout мин."
