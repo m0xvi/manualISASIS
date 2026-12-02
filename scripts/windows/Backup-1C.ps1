@@ -414,7 +414,8 @@ function Format-PidList {
     if ($null -eq $Processes -or $Processes.Count -eq 0) { return '' }
     [string[]]$pids = @()
     foreach ($p in $Processes) {
-        if ($null -ne $p) { $pids += "$($p.Id)" }
+        $pidVal = Get-Prop -Object $p -Name 'Id'
+        if ($null -ne $pidVal) { $pids += "$pidVal" }
     }
     return ($pids -join ', ')
 }
@@ -441,7 +442,7 @@ function Get-1CProcessesForBase {
     } catch {
         Write-Log "Не удалось получить список процессов 1С через WMI/CIM: $($_.Exception.Message)" 'WARN'
     }
-    return ,$found
+    return $found
 }
 
 function Stop-StaleDumpProcesses {
