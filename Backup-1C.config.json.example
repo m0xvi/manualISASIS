@@ -1,0 +1,47 @@
+{
+  "BackupRoot": "D:\\Backup\\1C",
+  "RetentionDays": 21,
+
+  "Safety": {
+    "UseVss": true,
+    "AllowUnsafeCopy": false,
+    "Stop1CSessions": true
+  },
+
+  "Telegram": {
+    "BotToken": "1234567890:AAxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    "ChatId": "123456789",
+    "ThreadId": null,
+    "Proxy": "http://127.0.0.1:1080"
+  },
+
+  "Databases": [
+    {
+      "Name": "Бухгалтерия",
+      "Type": "DT",
+      "FilePath": "D:\\1C\\Accounting",
+      "Compress": true,
+      "OneCPath": "",
+      "User": "Администратор",
+      "Password": "",
+      "DtTimeoutMinutes": 120
+    },
+    {
+      "Name": "Зарплата и кадры",
+      "Type": "DT",
+      "FilePath": "D:\\1C\\Salary",
+      "Compress": true,
+      "OneCPath": "",
+      "User": "Администратор",
+      "Password": "",
+      "DtTimeoutMinutes": 120
+    },
+    {
+      "Name": "Управление предприятием",
+      "Type": "DT",
+      "FilePath": "D:\\1C\\UT",
+      "Compress": true,
+      "DtTimeoutMinutes": 180
+    }
+  ]
+}
