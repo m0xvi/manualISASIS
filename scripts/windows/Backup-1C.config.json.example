@@ -1,18 +1,20 @@
 {
   "BackupRoot": "D:\\Backup\\1C",
   "RetentionDays": 21,
+  "MinFreeSpaceGB": 2,
+  "OneCPath": "",
 
   "Safety": {
+    "Stop1CSessions": true,
     "UseVss": true,
-    "AllowUnsafeCopy": false,
-    "Stop1CSessions": true
+    "AllowUnsafeCopy": false
   },
 
   "Telegram": {
-    "BotToken": "1234567890:AAxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
-    "ChatId": "123456789",
+    "BotToken": "<BOT_TOKEN>",
+    "ChatId": "<CHAT_ID>",
     "ThreadId": null,
-    "Proxy": "http://127.0.0.1:1080"
+    "Proxy": "socks5h://127.0.0.1:1080"
   },
 
   "Databases": [
@@ -23,7 +25,8 @@
       "Compress": true,
       "OneCPath": "",
       "User": "Администратор",
-      "Password": "",
+      "Password": "<PASSWORD_OR_EMPTY>",
+      "UcCode": "",
       "DtTimeoutMinutes": 120
     },
     {
@@ -33,14 +36,17 @@
       "Compress": true,
       "OneCPath": "",
       "User": "Администратор",
-      "Password": "",
+      "Password": "<PASSWORD_OR_EMPTY>",
+      "UcCode": "",
       "DtTimeoutMinutes": 120
     },
     {
-      "Name": "Управление предприятием",
+      "Name": "Управление торговлей",
       "Type": "DT",
-      "FilePath": "D:\\1C\\UT",
+      "FilePath": "D:\\1C\\Trade",
       "Compress": true,
+      "User": "Администратор",
+      "Password": "<PASSWORD_OR_EMPTY>",
       "DtTimeoutMinutes": 180
     }
   ]
