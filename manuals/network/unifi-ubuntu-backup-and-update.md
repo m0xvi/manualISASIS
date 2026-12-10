@@ -385,6 +385,23 @@ mongo --port 27117 ace --eval 'db.device.find({}, {_id:0, name:1, model:1, versi
 10.0.30.22  BZ2LR  4.0.80.10875  ap-old-spare
 ```
 
+На большом парке удобнее сгруппировать устройства по `model`+`version` — отстающие точки видны сразу:
+
+```bash
+mongo --port 27117 ace --eval 'db.device.aggregate([{$group:{_id:{model:"$model",version:"$version"},count:{$sum:1},ips:{$push:"$ip"}}},{$sort:{"_id.model":1,"_id.version":1}}]).forEach(function(g){print(g._id.model + "  " + g._id.version + "  x" + g.count + "  " + g.ips.join(", "))})'
+```
+
+```text
+BZ2    4.3.28.11361  x5   10.0.30.21, 10.0.30.23, 10.0.30.24, 10.0.30.25, 10.0.30.26
+BZ2LR  4.0.80.10875  x1   10.0.40.7          <- отстающая
+BZ2LR  4.3.28.11361  x9   10.0.30.22, ...
+U7LR   6.6.77.15402  x2   10.0.20.31, 10.0.20.32   <- отстающие
+U7LR   6.8.2.15592   x5   10.0.20.11, ...
+U7LT   6.8.2.15592   x4   10.0.20.12, ...
+```
+
+Каждую группу сверяете с последним release в справочнике кодов (шаг 2); группы, где версия совпадает, не трогаете.
+
 **Шаг 2. Понять, что реально обновляется.** Сравните `version` из шага 1 с последним release в справочнике кодов [references/unifi-firmware-platform-codes.md](../../references/unifi-firmware-platform-codes.md) (собирается автоматически job `catalog`, ~625 кодов). Из корня репозитория:
 
 ```bash
@@ -540,6 +557,7 @@ sudo journalctl -u unifi -n 50 --no-pager
 | `Something went wrong during running apt-get update!` внутри скрипта Glenn R. (повторяется 3 раза) | `apt update` спотыкается о мёртвый репозиторий UniFi (403/451 из РФ) и репозиторий MongoDB 4.4 с истёкшим ключом; скрипт продолжает работу | Не фатально, если целевые пакеты ставятся из живых репо: проверьте `dpkg -l openjdk-17-jre-headless`. После апгрейда уберите мёртвые списки из `/etc/apt/sources.list.d/` в отдельную папку и сделайте `sudo apt update` |
 | Скрипт «висит» сразу после баннера `Thank you for using my Easy Update Script :-)`, курсор мигает | Молчаливые шаги старта: `systemctl stop unattended-upgrades` ждёт застрявшую службу (часто после прерванных запусков), или DNS-проверка `check_dns` долго таймаутится на заблокированных `ui.com`/`ubnt.com`, или ждётся dpkg-lock от осиротевшего `apt` | Вторая сессия: `pstree -p $(pgrep -f unifi-update.sh \| head -1)`. В первой — `Ctrl+C` (на этом этапе ничего не менялось). Затем: `systemctl kill -s SIGKILL unattended-upgrades`, `systemctl reset-failed`, `systemctl disable unattended-upgrades`; убить осиротевшие `apt`/`dpkg`, при пустых процессах снять lock-файлы и `sudo dpkg --configure -a`; запустить заново. Пауза 3–4 минуты с последующим выводом = это `check_dns`, просто медленно |
 | Скрипт предлагает 10.x, а UniFi потом не стартует | UniFi 10.1+ требует Java 25; `openjdk-25` в Ubuntu 20.04 нет | Поставьте `temurin-25-jre` из `apt.glennr.nl/repo focal temurin/25` (раздел 7.3) либо зафиксируйте версию: `--custom-url https://dl.ui.com/unifi/8.5.6/unifi_sysvinit_all.deb` |
+| Точка, которую уже прошивали, снова на старой версии | Устройство сбрасывали до заводских, физически заменяли (в базе осталась запись с прежним именем) или оно было недоступно во время прогона | Сверьте `ip`/`mac` записи с фактическим устройством: `mongo --port 27117 ace --eval 'db.device.find({name:\"<имя>\"},{_id:0,name:1,mac:1,ip:1,version:1})'`; прошейте заново, а запись-двойник удалите через `Forget` |
 | `sha256sum: <файл>: No such file or directory` после `curl -fL -o ~/…` | В контрольной строке имя без пути, а `sha256sum -c` ищет файл в текущем каталоге; под `sudo su` `~` = `/root` | Полный путь в обеих командах; перепроверить скачанный файл: `sha256sum /root/unifi_10.6.109.deb` (раздел 7.5) |
 | `curl -sI https://dl.ui.com/...` → `HTTP/2 451` | Гео-блок «Unavailable For Legal Reasons» на стороне провайдера | Путь через `dl.ui.com` закрыт: архив Glenn R. через `--custom-url` (раздел 3, Способ 3, п. 3) или `file://` (п. 5) |
 | Скачивание `.deb` внутри скрипта → `403` на `fw-download.ubnt.com` | Скрипт дошёл до третьего источника из четырёх; первые два — `dl.ui.com` | Проверьте `curl -sI https://dl.ui.com/unifi/8.5.6/unifi_sysvinit_all.deb`; если `403`/`451` — ссылка из архива `api.glennr.nl` (раздел 3, Способ 3) |
