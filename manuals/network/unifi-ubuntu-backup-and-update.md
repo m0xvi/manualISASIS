@@ -402,6 +402,20 @@ U7LT   6.8.2.15592   x4   10.0.20.12, ...
 
 Каждую группу сверяете с последним release в справочнике кодов (шаг 2); группы, где версия совпадает, не трогаете.
 
+Когда целевые версии известны, отстающие выбираются одним запросом (подставьте свои коды и версии):
+
+```bash
+mongo --port 27117 ace --eval 'db.device.find({$or:[{model:{$in:["U7LR","U7LT"]},version:{$ne:"6.8.2.15592"}},{model:{$in:["BZ2","BZ2LR"]},version:{$ne:"4.3.28.11361"}}]},{_id:0,name:1,ip:1,model:1,version:1,state:1}).forEach(function(d){print(d.ip + "  " + d.model + "  " + d.version + "  state=" + (d.state || "-") + "  " + (d.name || "-"))})'
+```
+
+**Шаг 2б. Отсеять точки, которых нет в сети.** Прошивка устройства, которое выключено или демонтировано, — пустая трата времени: Custom Upgrade уйдёт в `Provisioning`/`Failed`. Статус и время последнего контакта видны в базе (`state: 1` — подключена, `uptime` — сколько секунд на связи, `last_seen` — эпоха в миллисекундах):
+
+```bash
+mongo --port 27117 ace --eval 'db.device.find({version:{$ne:"6.8.2.15592"}},{_id:0,name:1,ip:1,mac:1,model:1,version:1,state:1,uptime:1,last_seen:1,adopted:1,disabled:1}).forEach(function(d){d.last_seen = d.last_seen ? new Date(d.last_seen).toISOString() : "-"; printjson(d)})'
+```
+
+`last_seen` старше нескольких часов и `state` не `1` — точка не в сети: сначала питание/PoE и доступность по сети, потом прошивка. Записи о физически заменённых или снятых устройствах удаляйте через `Forget`, иначе они вечно висят в аудите с устаревшей версией.
+
 **Шаг 2. Понять, что реально обновляется.** Сравните `version` из шага 1 с последним release в справочнике кодов [references/unifi-firmware-platform-codes.md](../../references/unifi-firmware-platform-codes.md) (собирается автоматически job `catalog`, ~625 кодов). Из корня репозитория:
 
 ```bash
@@ -557,6 +571,7 @@ sudo journalctl -u unifi -n 50 --no-pager
 | `Something went wrong during running apt-get update!` внутри скрипта Glenn R. (повторяется 3 раза) | `apt update` спотыкается о мёртвый репозиторий UniFi (403/451 из РФ) и репозиторий MongoDB 4.4 с истёкшим ключом; скрипт продолжает работу | Не фатально, если целевые пакеты ставятся из живых репо: проверьте `dpkg -l openjdk-17-jre-headless`. После апгрейда уберите мёртвые списки из `/etc/apt/sources.list.d/` в отдельную папку и сделайте `sudo apt update` |
 | Скрипт «висит» сразу после баннера `Thank you for using my Easy Update Script :-)`, курсор мигает | Молчаливые шаги старта: `systemctl stop unattended-upgrades` ждёт застрявшую службу (часто после прерванных запусков), или DNS-проверка `check_dns` долго таймаутится на заблокированных `ui.com`/`ubnt.com`, или ждётся dpkg-lock от осиротевшего `apt` | Вторая сессия: `pstree -p $(pgrep -f unifi-update.sh \| head -1)`. В первой — `Ctrl+C` (на этом этапе ничего не менялось). Затем: `systemctl kill -s SIGKILL unattended-upgrades`, `systemctl reset-failed`, `systemctl disable unattended-upgrades`; убить осиротевшие `apt`/`dpkg`, при пустых процессах снять lock-файлы и `sudo dpkg --configure -a`; запустить заново. Пауза 3–4 минуты с последующим выводом = это `check_dns`, просто медленно |
 | Скрипт предлагает 10.x, а UniFi потом не стартует | UniFi 10.1+ требует Java 25; `openjdk-25` в Ubuntu 20.04 нет | Поставьте `temurin-25-jre` из `apt.glennr.nl/repo focal temurin/25` (раздел 7.3) либо зафиксируйте версию: `--custom-url https://dl.ui.com/unifi/8.5.6/unifi_sysvinit_all.deb` |
+| Custom Upgrade висит в `Provisioning` или заканчивается `Failed`, хотя URL с `.bin` открывается | Точка не в сети: выключена, снята, недоступен её VLAN; в базе `state` не `1`, `last_seen` устарел | Проверить статус запросом из шага 2б, `ping <IP-точки>`; сначала вернуть устройство в сеть, потом прошивать. Для снятых точек — `Forget` |
 | Точка, которую уже прошивали, снова на старой версии | Устройство сбрасывали до заводских, физически заменяли (в базе осталась запись с прежним именем) или оно было недоступно во время прогона | Сверьте `ip`/`mac` записи с фактическим устройством: `mongo --port 27117 ace --eval 'db.device.find({name:\"<имя>\"},{_id:0,name:1,mac:1,ip:1,version:1})'`; прошейте заново, а запись-двойник удалите через `Forget` |
 | `sha256sum: <файл>: No such file or directory` после `curl -fL -o ~/…` | В контрольной строке имя без пути, а `sha256sum -c` ищет файл в текущем каталоге; под `sudo su` `~` = `/root` | Полный путь в обеих командах; перепроверить скачанный файл: `sha256sum /root/unifi_10.6.109.deb` (раздел 7.5) |
 | `curl -sI https://dl.ui.com/...` → `HTTP/2 451` | Гео-блок «Unavailable For Legal Reasons» на стороне провайдера | Путь через `dl.ui.com` закрыт: архив Glenn R. через `--custom-url` (раздел 3, Способ 3, п. 3) или `file://` (п. 5) |
