@@ -16,6 +16,12 @@
 |---|---|
 | [UniFi: бэкап и обновление на Ubuntu Server](manuals/network/unifi-ubuntu-backup-and-update.md) | Бэкап контроллера, обновление контроллера на Ubuntu, последовательное обновление точек доступа, ограничения для РФ, переход на 10.6.109 (Java 25 на focal) и переезд на UniFi OS Server |
 
+### NAS / Файлы и синхронизация
+
+| Мануал | Что внутри |
+|---|---|
+| [Синхронизация офисной папки Synology NAS: ноутбук (Windows) + Android](manuals/nas/synology-drive-office-sync.md) | Папка доступна только в локальной сети офиса: Synology Drive Server + папка группы, Synology Drive Client на ноутбуке (two-way, On-demand Sync, конфликты), задача «только скачивание» на Android, лимиты имён/путей/файлов, запрет «живых» баз и SMB+Drive на одних файлах, проверка готовности скриптами, план Б для доступа вне офиса (VPN/Tailscale/ShareSync) |
+
 ### Серверы / Linux
 
 _Пока пусто — добавляйте новые мануалы в `manuals/server/`._
@@ -39,12 +45,15 @@ manualISASIS/
 ├── README.md              ← это оглавление
 ├── HISTORY.md             ← история запросов
 ├── manuals/               ← мануалы по категориям
+│   ├── nas/               ← NAS, файлы, синхронизация
 │   ├── network/           ← сеть и Wi-Fi
 │   └── windows/           ← Windows Server и рабочие станции
 ├── assets/                ← скриншоты и схемы к мануалам
+│   ├── nas/
 │   └── network/
 ├── references/            ← справочники и входные данные workflow
 ├── scripts/               ← готовые скрипты к мануалам (без секретов)
+│   ├── synology/
 │   └── windows/
 └── .github/workflows/     ← зеркала файлов Ubiquiti через GitHub Actions
 ```
