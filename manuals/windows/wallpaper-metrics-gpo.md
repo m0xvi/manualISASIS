@@ -258,6 +258,7 @@ type "%LOCALAPPDATA%\Wallpaper\last-run.log"
 |---|---|---|
 | Чёрные обои, метрики на месте | `base.jpg` не найден: нет файла, опечатка в UNC, SYSVOL недоступен | `dir` UNC с клиента (раздел 1); скрипт молча подставляет чёрный фон — путь проверяется глазами |
 | Обои не меняются вообще | GPO не отработала или ExecutionPolicy | `gpresult /r /scope user`; запуск команды вручную; `-ExecutionPolicy Bypass` в параметрах (раздел 3.3) |
+| При сохранении: «В GDI+ возникла ошибка общего вида» (строка `Save`, в `last-run.log`) | каталог `%LOCALAPPDATA%\Wallpaper` ещё не создан — первая машина (логгер создавал его только после сохранения); либо файл прошлого запуска заблокирован/read-only | фикс скрипта от 16.12.2026: каталог создаётся **до** Save, старый файл удаляется, при падении кодека — повтор без `EncoderParameters`, в лог пишется `[файл: …]`; вручную: `New-Item -ItemType Directory -Path "$env:LOCALAPPDATA\Wallpaper" -Force` и повторить запуск |
 | Файл новый, а на экране старая картинка | кэш `TranscodedWallpaper` / `CachedFiles` | скрипт чистит кэш сам при каждом запуске; если мешает стороннее ПО — logoff-скрипт `clear-wallpaper-cache.cmd` из [BGInfo-мануала](bginfo-gpo-wallpaper.md), раздел 4 |
 | Вместо списка IP пусто или мусор | сеть ещё не поднялась | «Always wait for the network at computer startup and logon» (раздел 3.3.A) |
 | «Залипает» метрика другого пользователя | общий путь к результату | оставьте `%LOCALAPPDATA%` в скрипте — так и задумано |

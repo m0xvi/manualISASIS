@@ -46,6 +46,13 @@ function Write-WallpaperLog {
 
 try {
 
+    # Каталог результата обязан существовать ДО Save: GDI+ падает с
+    # «В GDI+ возникла ошибка общего вида», если каталога ещё нет
+    # (на первой машине его нет — логгер создавал его только после сохранения).
+    if (-not (Test-Path -LiteralPath $OutDir)) {
+        New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
+    }
+
     # =====================================================================
     # 1. Метрики ПК и сеанса
     # =====================================================================
@@ -161,11 +168,22 @@ try {
     # 3. Сохранение (JPEG quality 92)
     # =====================================================================
     $codec = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object { $_.MimeType -eq 'image/jpeg' }
-    if ($codec) {
-        $enc = New-Object System.Drawing.Imaging.EncoderParameters(1)
-        $enc.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter([System.Drawing.Imaging.Encoder]::Quality, [long]92)
-        $bmp.Save($OutFile, $codec, $enc)
-    } else {
+
+    # Файл прошлого запуска: может быть открыт другим процессом или read-only
+    if (Test-Path -LiteralPath $OutFile) {
+        Remove-Item -LiteralPath $OutFile -Force
+    }
+
+    try {
+        if ($codec) {
+            $enc = New-Object System.Drawing.Imaging.EncoderParameters(1)
+            $enc.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter([System.Drawing.Imaging.Encoder]::Quality, [long]92)
+            $bmp.Save($OutFile, $codec, $enc)
+        } else {
+            $bmp.Save($OutFile)
+        }
+    } catch {
+        # Второй шанс без EncoderParameters — часть сборок GDI+ падает именно на них
         $bmp.Save($OutFile)
     }
     $bmp.Dispose()
@@ -199,6 +217,8 @@ public static extern bool SystemParametersInfo(int uAction, int uParam, string l
     Write-WallpaperLog ('OK  {0}' -f $OutFile)
 }
 catch {
-    Write-WallpaperLog ('ERROR  {0}: {1}' -f $_.Exception.Message, $_.ScriptStackTrace)
+    $msg = $_.Exception.Message
+    if ($_.Exception.InnerException) { $msg += ' | inner: ' + $_.Exception.InnerException.Message }
+    Write-WallpaperLog ('ERROR  {0}  [файл: {1}]: {2}' -f $msg, $OutFile, $_.ScriptStackTrace)
     exit 1
 }
