@@ -26,6 +26,7 @@ _Пока пусто — добавляйте новые мануалы в `manu
 |---|---|
 | [BGInfo через GPO: обои и разные конфигурации для групп](manuals/windows/bginfo-gpo-wallpaper.md) | Почему «залипает» чужая картинка, корректные пути и кэш обоев Windows, доставка через GPP, Security Filtering с учётом MS16-072, Item-Level Targeting, loopback, аналоги (Desktop Info, Rainmeter, PowerShell) |
 | [Бэкап 1С (.dt) по расписанию: «через раз» и зависшие конфигураторы](manuals/windows/1c-dt-backup-task-scheduler.md) | Почему `1cv8 DESIGNER /DumpIB` зависает и работает через раз, `/DisableStartupDialogs`, имя файла без `%date%`, настройка задачи Планировщика, лицензии и `/UC`, готовые скрипты в `scripts/windows/` |
+| [Обои с метриками ПК через GPO: общий фон админа + данные каждого ПК поверх](manuals/windows/wallpaper-metrics-gpo.md) | Схема «base.jpg в SYSVOL → Logon-скрипт рисует панель (Boot Time, Host Name, IP, Logon Domain/Server, OS, User) → SystemParametersInfo», готовый `scripts/windows/wallpaper-logon.ps1`, подробное развёртывание на DC (SYSVOL, GPMC, линковка, тест, откат), кэш обоев, периодическое обновление, таблица ошибок и кастомизации |
 | [Тихий бекап нескольких баз 1С (.dt.zip) с уведомлением в Telegram](manuals/windows/1c-backup-dt-telegram.md) | Пакетная выгрузка нескольких локальных файловых баз 1С через `DESIGNER /DumpIB` без окон, автовыбор x64 `1cv8.exe`, корректное закрытие сессий, сжатие ZIP64 (> 2 ГБ), отчёт в Telegram через `socks5h`/`http` прокси, `Backup-1C.ps1` и `setup-scheduled-task.ps1` |
 
 ### Прочее
