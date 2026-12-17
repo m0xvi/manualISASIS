@@ -221,6 +221,76 @@ Invoke-Command -ComputerName PC01, PC02, SRV01 -ScriptBlock {
 - Не класть результат в общий путь (`C:\BGInfo\...`, сетевую папку) — «залипнет» у всех (причина 1 [BGInfo-мануала](bginfo-gpo-wallpaper.md)).
 - Не пересохранять скрипт через Блокнот: кодировка обязана остаться UTF-8 с BOM.
 
+### 3.9. Если GPO не применилась: диагностика
+
+Признаки: в `gpresult /r /scope user` **нет** `Wallpaper-Metrics`, папки `%LOCALAPPDATA%\Wallpaper` на клиенте нет — скрипт не выполнялся вообще.
+
+**1. Существует ли GPO и линкнута ли она** (на DC, PowerShell):
+
+```powershell
+Import-Module GroupPolicy
+$g = Get-GPO -All | Where-Object DisplayName -like '*Wallpaper*'
+$g | Format-List DisplayName, GpoStatus, CreationTime
+
+# на каких контейнерах висит линк (пусто = нигде — самая частая причина):
+$guid = "{$($g.Id)}"
+Get-ADObject -Filter "gPLink -like '*$guid*'" -Properties gPLink |
+    Select-Object DistinguishedName, gPLink
+```
+
+В GPMC то же самое: правый клик по домену/OU → **Show Linked Group Policy Objects**. **Создать GPO ≠ привязать**: объект в узле Group Policy Objects без линка никогда не применяется. Проверьте и то, что в самой GPO на вкладке Logon реально есть строка скрипта (GPO «пустая» для пользователя — в gpresult не попадёт).
+
+**2. Причина на клиенте — один отчёт на всё:**
+
+```bat
+gpresult /h gpresult.html
+```
+
+В отчёте будут разделы применённых, **отфильтрованных** и **заблокированных** GPO прямо с причинами (Security Filtering, Block Inheritance, WMI-фильтр, «нет прав»). Ищите `Wallpaper-Metrics` именно там.
+
+**3. Прочие частые причины:**
+
+- **GPO видна в «Конфигурации компьютера», но отсутствует в «Конфигурации пользователя»** — самый показательный случай: либо секция User в GPO пуста (строку на вкладке Logon не добавили/не сохранили), либо на **OU пользователя** включён Block Inheritance: корневой линк до OU компьютеров доходит, а до OU пользователей — нет. Проверка: вкладка Logon в самой GPO + правый клик OU → Block Inheritance; в `gpresult /h` секция пользователя покажет причину. После исправления — `gpupdate /force` и **перелогин**: обновление политики логон-скрипт не выполняет.
+- **Security Filtering / MS16-072**: в GPO → Delegation у `Authenticated Users` должно остаться право **Read** (раздел 5.2 [BGInfo-мануала](bginfo-gpo-wallpaper.md)); без Read пользовательские GPO молча не применяются.
+- **Block Inheritance** на OU пользователя (правый клик OU → Block Inheritance): GPO, линкованная на домен, в такой OU не доедет — линкуйте прямо на OU или снимите блокировку.
+- **Репликация**: GPO создали на одном DC, а клиент обработал политику с другого. Проверить и синхронизировать:
+
+```powershell
+repadmin /replsummary          # состояние репликации AD между DC
+repadmin /syncall /AdeP        # принудительно синхронизировать AD со всеми
+# SYSVOL (файлы) — отдельно, проверить на КАЖДОМ DC:
+dir \\dc1\<FQDN>\SYSVOL\<FQDN>\scripts\wallpaper-logon.ps1
+dir \\dc2\<FQDN>\SYSVOL\<FQDN>\scripts\wallpaper-logon.ps1
+```
+
+- **`gpupdate /force` + перелогин**: логон-скрипт выполняется только при входе в систему — обновление политики само его не запустит.
+
+**4. «Групповая политика была применена с: DC…» в gpresult — это не ошибка и не привязка.**
+
+Строка означает, какой DC выбрал **сам клиент** в этот раз для чтения настроек (DNS SRV-записи + Active Directory Sites + доступность). В настройках GPO «применять с такого-то DC» не существует; GPO реплицируется (AD + SYSVOL), поэтому после репликации политика одинакова с любого DC — «переключать политику на основной DC» нечего, достаточно дождаться/форсировать репликацию (команды выше) и тестировать заново.
+
+Если клиенты стабильно уходят на «не тот» DC — это уже вопрос AD Sites and Services: подсети клиентов должны лежать в сайте нужного DC (иначе клиент берёт любой доступный). Проверка выбора:
+
+```bat
+nltest /dsgetdc:<FQDN домена> /force
+```
+
+**5. Чужой BGInfo перетирает обои.** Если
+
+```bat
+reg query "HKCU\Control Panel\Desktop" /v WallPaper
+```
+
+показывает `%TEMP%\BGInfo.bmp`, `C:\BGInfo\...` и т.п. — поверх результата работает сторонний BGInfo (путь в `%Temp%` — ровно ловушка из [BGInfo-мануала](bginfo-gpo-wallpaper.md): на мультипользовательских ПК он распадается на `Temp\1`, `Temp\2`). Найдите его источник запуска и отключите:
+
+```bat
+schtasks /query /fo LIST /v | findstr /i "bginfo"
+reg query "HKCU\Software\Microsoft\Windows\CurrentVersion\Run"
+dir "%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup"
+```
+
+плюс `gpresult /h` — если BGInfo раздаётся GPP (Files/Scheduled Task/Startup), отключите элемент там (разделы 1–3 [BGInfo-мануала](bginfo-gpo-wallpaper.md)). Пока BGInfo запущен — он будет отбирать обои у нашего скрипта при каждом своём срабатывании.
+
 ---
 
 ## 4. Обновление обоев и метрик
@@ -259,6 +329,9 @@ type "%LOCALAPPDATA%\Wallpaper\last-run.log"
 | Чёрные обои, метрики на месте | `base.jpg` не найден: нет файла, опечатка в UNC, SYSVOL недоступен | `dir` UNC с клиента (раздел 1); скрипт молча подставляет чёрный фон — путь проверяется глазами |
 | Обои не меняются вообще | GPO не отработала или ExecutionPolicy | `gpresult /r /scope user`; запуск команды вручную; `-ExecutionPolicy Bypass` в параметрах (раздел 3.3) |
 | При сохранении: «В GDI+ возникла ошибка общего вида» (строка `Save`, в `last-run.log`) | каталог `%LOCALAPPDATA%\Wallpaper` ещё не создан — первая машина (логгер создавал его только после сохранения); либо файл прошлого запуска заблокирован/read-only | фикс скрипта от 16.12.2026: каталог создаётся **до** Save, старый файл удаляется, при падении кодека — повтор без `EncoderParameters`, в лог пишется `[файл: …]`; вручную: `New-Item -ItemType Directory -Path "$env:LOCALAPPDATA\Wallpaper" -Force` и повторить запуск |
+| В `gpresult` нет `Wallpaper-Metrics`, папки `%LOCALAPPDATA%\Wallpaper` нет — скрипт не выполнялся | GPO создана, но не линкована / отфильтрована (Security Filtering, Block Inheritance) / не реплицировалась к DC, с которого читал клиент | раздел 3.9: `Get-GPO` + запрос `gPLink`, `gpresult /h`, `repadmin /syncall /AdeP` |
+| Обои перетирает другой штамп: `WallPaper` = `%TEMP%\BGInfo.bmp` и т.п. | на ПК работает сторонний BGInfo (путь в `%Temp%` — ловушка BGInfo-мануала) | раздел 3.9, п.5: найти источник запуска BGInfo и отключить |
+| `gpresult`: «Групповая политика была применена с: \<другой DC\>» | это DC, выбранный клиентом в этот раз (DNS/Sites/доступность), а не привязка GPO к серверу | не ошибка: после репликации политика одинакова с любого DC — раздел 3.9, п.4 |
 | Файл новый, а на экране старая картинка | кэш `TranscodedWallpaper` / `CachedFiles` | скрипт чистит кэш сам при каждом запуске; если мешает стороннее ПО — logoff-скрипт `clear-wallpaper-cache.cmd` из [BGInfo-мануала](bginfo-gpo-wallpaper.md), раздел 4 |
 | Вместо списка IP пусто или мусор | сеть ещё не поднялась | «Always wait for the network at computer startup and logon» (раздел 3.3.A) |
 | «Залипает» метрика другого пользователя | общий путь к результату | оставьте `%LOCALAPPDATA%` в скрипте — так и задумано |
