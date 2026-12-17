@@ -121,7 +121,6 @@ try {
     # чтобы на 2K/4K картинке текст выглядел так же.
     $scale    = $h / 1080.0
     $fontSize = [Math]::Max(14, [int](22 * $scale))
-    $margin   = [Math]::Max(16, [int](64 * $scale))
     $padX     = [Math]::Max(8,  [int](32 * $scale))
     $padY     = [Math]::Max(8,  [int](28 * $scale))
     $colGap   = [Math]::Max(16, [int](48 * $scale))
@@ -139,19 +138,39 @@ try {
         foreach ($v in $r.Values) { $valueW = [Math]::Max($valueW, $g.MeasureString([string]$v, $valueFont).Width) }
     }
 
-    $labelX = $margin + $padX
-    $valueX = $labelX + [int]$labelW + $colGap
-
     $lines = 0
     foreach ($r in $rows) { $lines += $r.Values.Count }
     $panelW = [int]($padX * 2 + $labelW + $colGap + $valueW)
     $panelH = [int]($padY * 2 + $lines * $lineH + ($rows.Count - 1) * $rowGap)
 
+    # Позиция панели — левый нижний угол экрана (правее столбца иконок, как в ТЗ).
+    # Целевая точка задаётся в экранных координатах и переводится в координаты
+    # base.jpg по правилу стиля Fill (масштаб покрытия + центральная обрезка):
+    # место панели одинаково при любом разрешении картинки и экрана.
+    $scrW = 1920
+    $scrH = 1080
+    try {
+        Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
+        $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+        $scrW = $bounds.Width
+        $scrH = $bounds.Height
+    } catch { }
+    $fill   = [Math]::Max($scrW / $w, $scrH / $h)                 # масштаб Fill
+    $offX   = ($w * $fill - $scrW) / 2                            # обрезка по горизонтали
+    $offY   = ($h * $fill - $scrH) / 2                            # обрезка по вертикали
+    $panelX = [int](([int]($scrW * 0.08) + $offX) / $fill)        # левый край: 8% ширины экрана
+    $panelY = [int]((($scrH - [int]($scrH * 0.07)) + $offY) / $fill) - $panelH  # низ панели: 7% от низа
+    if ($panelX -lt 0) { $panelX = 0 }
+    if ($panelY -lt 0) { $panelY = 0 }
+
+    $labelX = $panelX + $padX
+    $valueX = $labelX + [int]$labelW + $colGap
+
     $panelBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(160, 0, 0, 0))
-    $g.FillRectangle($panelBrush, $margin, $margin, $panelW, $panelH)
+    $g.FillRectangle($panelBrush, $panelX, $panelY, $panelW, $panelH)
 
     $white = [System.Drawing.Brushes]::White
-    $y = $margin + $padY
+    $y = $panelY + $padY
     foreach ($r in $rows) {
         $g.DrawString($r.Label, $labelFont, $white, $labelX, $y)
         $vy = $y
