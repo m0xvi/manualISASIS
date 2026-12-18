@@ -119,14 +119,15 @@ try {
 
     # Размеры заданы под 1080p и масштабируются по высоте base.jpg,
     # чтобы на 2K/4K картинке текст выглядел так же.
-    # Все константы — половина исходных: блок данных уменьшен в 2 раза.
+    # Блок данных: после уменьшения вдвое слегка увеличен по запросу —
+    # шрифт 14 px (было 11), отступы и интерлиньяж пропорционально.
     $scale    = $h / 1080.0
-    $fontSize = [Math]::Max(8,  [int](11 * $scale))
-    $padX     = [Math]::Max(4,  [int](16 * $scale))
-    $padY     = [Math]::Max(4,  [int](14 * $scale))
-    $colGap   = [Math]::Max(8,  [int](24 * $scale))
-    $lineH    = [Math]::Max(8,  [int](17 * $scale))
-    $rowGap   = [Math]::Max(2,  [int](4 * $scale))
+    $fontSize = [Math]::Max(8,  [int](14 * $scale))
+    $padX     = [Math]::Max(4,  [int](20 * $scale))
+    $padY     = [Math]::Max(4,  [int](18 * $scale))
+    $colGap   = [Math]::Max(8,  [int](32 * $scale))
+    $lineH    = [Math]::Max(8,  [int](22 * $scale))
+    $rowGap   = [Math]::Max(2,  [int](5 * $scale))
 
     $labelFont = New-Object System.Drawing.Font('Segoe UI', $fontSize, [System.Drawing.FontStyle]::Bold,    [System.Drawing.GraphicsUnit]::Pixel)
     $valueFont = New-Object System.Drawing.Font('Segoe UI', $fontSize, [System.Drawing.FontStyle]::Regular, [System.Drawing.GraphicsUnit]::Pixel)
@@ -159,7 +160,7 @@ try {
     $fill   = [Math]::Max($scrW / $w, $scrH / $h)                 # масштаб Fill
     $offX   = ($w * $fill - $scrW) / 2                            # обрезка по горизонтали
     $offY   = ($h * $fill - $scrH) / 2                            # обрезка по вертикали
-    $panelX = [int](([int]($scrW * 0.08) + $offX) / $fill)        # левый край: 8% ширины экрана
+    $panelX = [int](([int]($scrW * 0.10) + $offX) / $fill)        # левый край: 10% ширины экрана (сдвиг вправо)
     $panelY = [int]((($scrH - [int]($scrH * 0.07)) + $offY) / $fill) - $panelH  # низ панели: 7% от низа
     if ($panelX -lt 0) { $panelX = 0 }
     if ($panelY -lt 0) { $panelY = 0 }
