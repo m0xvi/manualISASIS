@@ -119,13 +119,14 @@ try {
 
     # Размеры заданы под 1080p и масштабируются по высоте base.jpg,
     # чтобы на 2K/4K картинке текст выглядел так же.
+    # Все константы — половина исходных: блок данных уменьшен в 2 раза.
     $scale    = $h / 1080.0
-    $fontSize = [Math]::Max(14, [int](22 * $scale))
-    $padX     = [Math]::Max(8,  [int](32 * $scale))
-    $padY     = [Math]::Max(8,  [int](28 * $scale))
-    $colGap   = [Math]::Max(16, [int](48 * $scale))
-    $lineH    = [Math]::Max(16, [int](34 * $scale))
-    $rowGap   = [Math]::Max(4,  [int](8 * $scale))
+    $fontSize = [Math]::Max(8,  [int](11 * $scale))
+    $padX     = [Math]::Max(4,  [int](16 * $scale))
+    $padY     = [Math]::Max(4,  [int](14 * $scale))
+    $colGap   = [Math]::Max(8,  [int](24 * $scale))
+    $lineH    = [Math]::Max(8,  [int](17 * $scale))
+    $rowGap   = [Math]::Max(2,  [int](4 * $scale))
 
     $labelFont = New-Object System.Drawing.Font('Segoe UI', $fontSize, [System.Drawing.FontStyle]::Bold,    [System.Drawing.GraphicsUnit]::Pixel)
     $valueFont = New-Object System.Drawing.Font('Segoe UI', $fontSize, [System.Drawing.FontStyle]::Regular, [System.Drawing.GraphicsUnit]::Pixel)
